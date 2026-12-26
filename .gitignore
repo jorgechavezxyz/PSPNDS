@@ -1,0 +1,14 @@
+build/
+*.o
+*.elf
+*.PBP
+EBOOT.PBP
+PARAM.SFO
+.DS_Store
+testdata/*.nds
+testdata/*.sav
+testdata/*.dsv
+*.ppm
+*.dsv
+*.sav
+*.nds

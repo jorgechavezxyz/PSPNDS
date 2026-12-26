@@ -1,0 +1,443 @@
+#include "emu.h"
+
+#include "driver.h"
+#include "NDSSystem.h"
+#include "GPU.h"
+#include "SPU.h"
+#include "rasterize.h"
+#include "render3D.h"
+#include "slot1.h"
+#include "slot2.h"
+#include "armcpu.h"
+#include "path.h"
+#include "jit/mips_jit.h"
+#ifdef HAVE_JIT
+#include "arm_jit.h"
+#endif
+#ifdef PSP
+extern unsigned pspnds_prof_2d_us;
+extern unsigned pspnds_prof_3d_us;
+#endif
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef PSP
+#include "../frontend/psp/sound.h"
+#include "../frontend/psp/me_audio.h"
+extern "C" unsigned int sceKernelGetSystemTimeLow(void);
+#endif
+
+volatile bool execute = false;
+
+SoundInterface_struct *SNDCoreList[] = {
+	&SNDDummy,
+#ifdef PSP
+	&SNDPSP,
+#endif
+	NULL
+};
+
+GPU3DInterface *core3DList[] = {
+	&gpu3DNull,
+	&gpu3DRasterize,
+	NULL
+};
+
+static BaseDriver s_driver;
+static PspNdsFrame s_frame = {};
+static char s_error[256] = {};
+static char s_saveDir[512] = "./";
+static bool s_inited = false;
+static bool s_jit = false;
+static bool s_3d = true;
+static const char *s_biosMode = "freebios";
+static unsigned s_profCpuUs = 0;
+static unsigned s_profSpuUs = 0;
+static unsigned s_profFrames = 0;
+
+static bool file_exists(const char *path)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return false;
+	fclose(f);
+	return true;
+}
+
+static void try_load_bios()
+{
+	const char *pairs[][2] = {
+		{ "biosnds9.bin", "biosnds7.bin" },
+		{ "ROMS/biosnds9.bin", "ROMS/biosnds7.bin" },
+		{ "ms0:/PSP/GAME/PSPNDS/biosnds9.bin", "ms0:/PSP/GAME/PSPNDS/biosnds7.bin" },
+		{ NULL, NULL }
+	};
+	for (int i = 0; pairs[i][0]; i++) {
+		if (file_exists(pairs[i][0]) && file_exists(pairs[i][1])) {
+			CommonSettings.UseExtBIOS = true;
+			strncpy(CommonSettings.ARM9BIOS, pairs[i][0], MAX_PATH - 1);
+			strncpy(CommonSettings.ARM7BIOS, pairs[i][1], MAX_PATH - 1);
+			CommonSettings.ARM9BIOS[MAX_PATH - 1] = 0;
+			CommonSettings.ARM7BIOS[MAX_PATH - 1] = 0;
+			s_biosMode = "external";
+			printf("PSPNDS: using external BIOS %s / %s\n", pairs[i][0], pairs[i][1]);
+			return;
+		}
+	}
+	CommonSettings.UseExtBIOS = false;
+	s_biosMode = "freebios";
+}
+
+extern "C" const char *pspnds_save_dir()
+{
+	return s_saveDir;
+}
+
+static void set_error(const char *msg)
+{
+	snprintf(s_error, sizeof(s_error), "%s", msg ? msg : "unknown error");
+}
+
+bool pspnds_init(const char *romPath, const char *saveDir)
+{
+	s_error[0] = 0;
+	driver = &s_driver;
+
+	path.init(romPath);
+	path.LoadModulePath();
+	if (saveDir && saveDir[0]) {
+		snprintf(s_saveDir, sizeof(s_saveDir), "%s", saveDir);
+		size_t n = strlen(s_saveDir);
+		if (n + 1 < sizeof(s_saveDir) && s_saveDir[n - 1] != '/' && s_saveDir[n - 1] != '\\') {
+			s_saveDir[n] = '/';
+			s_saveDir[n + 1] = 0;
+		}
+		strncpy(path.pathToModule, s_saveDir, MAX_PATH - 1);
+		path.pathToModule[MAX_PATH - 1] = 0;
+		path.setpath(PathInfo::BATTERY, s_saveDir);
+	}
+
+	CommonSettings.use_jit = false;
+	CommonSettings.jit_max_block_size = 16;
+	CommonSettings.loadToMemory = false;
+	CommonSettings.num_cores = 1;
+	CommonSettings.advanced_timing = true;
+	CommonSettings.BootFromFirmware = false;
+	try_load_bios();
+
+#ifdef PSP
+	printf("PSPNDS: free RAM before NDS_Init %u\n", (unsigned)pspnds_probe_free_ram());
+#endif
+	if (NDS_Init() < 0) {
+		set_error("NDS_Init failed");
+		return false;
+	}
+#ifdef PSP
+	printf("PSPNDS: free RAM after NDS_Init %u\n", (unsigned)pspnds_probe_free_ram());
+#endif
+
+	slot1_Init();
+	slot1_Change(NDS_SLOT1_RETAIL_AUTO);
+	slot2_Init();
+	slot2_Change(NDS_SLOT2_NONE);
+
+	if (file_exists("pspnds-null3d"))
+		s_3d = false;
+	if (!s_3d || !GPU->Change3DRendererByID(RENDERID_SOFTRASTERIZER)) {
+		GPU->Change3DRendererByID(RENDERID_NULL);
+		s_3d = false;
+	}
+	GPU->SetColorFormat(NDSColorFormat_BGR555_Rev);
+	// PSPNDS presents nativeBuffer16. Resolving every frame into the custom
+	// buffer copies both screens without changing the pixels we display.
+	GPU->SetWillAutoResolveToCustomBuffer(false);
+
+	printf("PSPNDS: selecting sound core\n");
+#ifdef PSP
+	if (SPU_ChangeSoundCore(1, 735 * 4) != 0)
+		SPU_ChangeSoundCore(SNDCORE_DUMMY, 735 * 4);
+#else
+	SPU_ChangeSoundCore(SNDCORE_DUMMY, 735 * 4);
+#endif
+
+	printf("PSPNDS: loading ROM %s\n", romPath);
+	int loadResult = NDS_LoadROM(romPath);
+	printf("PSPNDS: NDS_LoadROM -> %d romsize=%u\n", loadResult, gameInfo.romsize);
+	if (loadResult < 0) {
+		set_error("NDS_LoadROM failed");
+		NDS_DeInit();
+		return false;
+	}
+
+#ifdef PSP
+	printf("PSPNDS: free RAM after ROM load %u\n", (unsigned)pspnds_probe_free_ram());
+#endif
+	printf("PSPNDS: save dir module=%s battery=%s\n", path.pathToModule, path.pathToBattery);
+#ifdef PSP
+	if (!file_exists("pspnds-interpreter") && pspnds_probe_free_ram() >= 768u * 1024u && mips_jit_init()) {
+		s_jit = true;
+		CommonSettings.use_jit = true;
+#ifdef HAVE_JIT
+		arm_jit_reset(true);
+#endif
+		printf("PSPNDS: dynarec enabled, free RAM %u\n", (unsigned)pspnds_probe_free_ram());
+	} else {
+		s_jit = false;
+		CommonSettings.use_jit = false;
+		printf("PSPNDS: dynarec fallback to interpreter, free RAM %u\n", (unsigned)pspnds_free_ram());
+	}
+#endif
+	execute = true;
+	s_inited = true;
+	return true;
+}
+
+void pspnds_shutdown()
+{
+	if (!s_inited)
+		return;
+	execute = false;
+	NDS_FreeROM();
+	NDS_DeInit();
+	s_inited = false;
+}
+
+bool pspnds_run_frame(const PspNdsPad &pad)
+{
+	if (!s_inited)
+		return false;
+
+	NDS_setPad(pad.right, pad.left, pad.down, pad.up, pad.select, pad.start,
+		pad.b, pad.a, pad.y, pad.x, pad.l, pad.r, pad.debug, pad.lid);
+	if (pad.touch)
+		NDS_setTouchPos(pad.touchX, pad.touchY);
+	else
+		NDS_releaseTouch();
+	NDS_beginProcessingInput();
+	NDS_endProcessingInput();
+
+#ifdef PSP
+	unsigned t0 = sceKernelGetSystemTimeLow();
+#endif
+	NDS_exec<false>();
+#ifdef PSP
+	unsigned t1 = sceKernelGetSystemTimeLow();
+#endif
+	SPU_Emulate_user();
+#ifdef PSP
+	unsigned t2 = sceKernelGetSystemTimeLow();
+	s_profCpuUs += t1 - t0;
+	s_profSpuUs += t2 - t1;
+	s_profFrames++;
+#endif
+
+	const NDSDisplayInfo &info = GPU->GetDisplayInfo();
+	s_frame.top = info.nativeBuffer16[0];
+	s_frame.bottom = info.nativeBuffer16[1];
+	s_frame.width = GPU_FRAMEBUFFER_NATIVE_WIDTH;
+	s_frame.height = GPU_FRAMEBUFFER_NATIVE_HEIGHT;
+	return s_frame.top && s_frame.bottom;
+}
+
+const PspNdsFrame &pspnds_frame()
+{
+	return s_frame;
+}
+
+static bool write_ppm(const char *path, const uint16_t *src, int w, int h)
+{
+	FILE *f = fopen(path, "wb");
+	if (!f)
+		return false;
+	fprintf(f, "P6\n%d %d\n255\n", w, h);
+	for (int i = 0; i < w * h; i++) {
+		uint16_t p = src[i];
+		unsigned char rgb[3];
+		rgb[0] = (unsigned char)(((p >> 0) & 31) * 255 / 31);
+		rgb[1] = (unsigned char)(((p >> 5) & 31) * 255 / 31);
+		rgb[2] = (unsigned char)(((p >> 10) & 31) * 255 / 31);
+		fwrite(rgb, 1, 3, f);
+	}
+	fclose(f);
+	return true;
+}
+
+bool pspnds_dump_frames(const char *topPath, const char *bottomPath)
+{
+	if (!s_frame.top || !s_frame.bottom)
+		return false;
+	return write_ppm(topPath, s_frame.top, s_frame.width, s_frame.height)
+		&& write_ppm(bottomPath, s_frame.bottom, s_frame.width, s_frame.height);
+}
+
+const char *pspnds_last_error()
+{
+	return s_error;
+}
+
+void pspnds_set_frameskip(bool skip)
+{
+	if (skip)
+		NDS_SkipNextFrame();
+}
+
+uint32_t pspnds_arm9_pc()
+{
+	return NDS_ARM9.instruct_adr;
+}
+
+uint32_t pspnds_arm7_pc()
+{
+	return NDS_ARM7.instruct_adr;
+}
+
+static size_t s_freeRam = 0;
+
+size_t pspnds_probe_free_ram()
+{
+#ifdef PSP
+	// pspSdkTotalFreeUserMemSize hangs this PPSSPP build, and
+	// sceKernelTotalFreeMemSize reports the kernel partition. Probe the heap
+	// only at init/load boundaries; the probe itself stalls the frame loop.
+	size_t total = 0;
+	void *blocks[96];
+	int n = 0;
+	size_t chunk = 1u << 20;
+	while (n < 96) {
+		void *p = malloc(chunk);
+		if (p) {
+			blocks[n++] = p;
+			total += chunk;
+		} else if (chunk > 4096) {
+			chunk >>= 1;
+		} else {
+			break;
+		}
+	}
+	while (n-- > 0)
+		free(blocks[n]);
+	s_freeRam = total;
+	return total;
+#else
+	return 0;
+#endif
+}
+
+size_t pspnds_free_ram()
+{
+	return s_freeRam;
+}
+
+void pspnds_set_cpu_jit(bool enable)
+{
+	s_jit = enable && mips_jit_available();
+	CommonSettings.use_jit = s_jit;
+#ifdef HAVE_JIT
+	if (s_inited)
+		arm_jit_reset(s_jit);
+#endif
+}
+
+bool pspnds_cpu_jit_enabled()
+{
+	return s_jit && CommonSettings.use_jit;
+}
+
+const char *pspnds_cpu_mode_name()
+{
+	return pspnds_cpu_jit_enabled() ? "jit" : "interpreter";
+}
+
+void pspnds_set_audio_mute(bool mute)
+{
+#ifdef PSP
+	psp_sound_set_mute(mute);
+#else
+	(void)mute;
+#endif
+}
+
+bool pspnds_audio_muted()
+{
+#ifdef PSP
+	return psp_sound_muted();
+#else
+	return true;
+#endif
+}
+
+const char *pspnds_audio_backend_name()
+{
+#ifdef PSP
+	return me_audio_backend_name();
+#else
+	return "dummy";
+#endif
+}
+
+void pspnds_set_3d_enabled(bool enable)
+{
+	s_3d = enable;
+	if (!s_inited)
+		return;
+	if (s_3d)
+		GPU->Change3DRendererByID(RENDERID_SOFTRASTERIZER);
+	else
+		GPU->Change3DRendererByID(RENDERID_NULL);
+}
+
+bool pspnds_3d_enabled()
+{
+	return s_3d;
+}
+
+void pspnds_profile_snapshot(unsigned *cpuUs, unsigned *spuUs, unsigned *frames)
+{
+	pspnds_profile_snapshot_ex(cpuUs, spuUs, NULL, NULL, NULL, NULL, frames);
+}
+
+void pspnds_profile_snapshot_ex(unsigned *cpuUs, unsigned *spuUs, unsigned *gpu2dUs, unsigned *gpu3dUs, unsigned *jitCompiled, unsigned *jitInterpreted, unsigned *frames)
+{
+	if (cpuUs)
+		*cpuUs = s_profCpuUs;
+	if (spuUs)
+		*spuUs = s_profSpuUs;
+	if (frames)
+		*frames = s_profFrames;
+#ifdef PSP
+	if (gpu2dUs)
+		*gpu2dUs = pspnds_prof_2d_us;
+	if (gpu3dUs)
+		*gpu3dUs = pspnds_prof_3d_us;
+	pspnds_prof_2d_us = 0;
+	pspnds_prof_3d_us = 0;
+#else
+	if (gpu2dUs)
+		*gpu2dUs = 0;
+	if (gpu3dUs)
+		*gpu3dUs = 0;
+#endif
+#ifdef HAVE_JIT
+	if (jitCompiled)
+		*jitCompiled = jit_compiled_ops;
+	if (jitInterpreted)
+		*jitInterpreted = jit_interpreted_ops;
+	jit_compiled_ops = 0;
+	jit_interpreted_ops = 0;
+#else
+	if (jitCompiled)
+		*jitCompiled = 0;
+	if (jitInterpreted)
+		*jitInterpreted = 0;
+#endif
+	s_profCpuUs = 0;
+	s_profSpuUs = 0;
+	s_profFrames = 0;
+}
+
+const char *pspnds_bios_mode_name()
+{
+	return s_biosMode;
+}
