@@ -229,6 +229,22 @@ static void hud_clear_line()
 	vfpu_clear16(s_hudLine, 0, 512 * 8);
 }
 
+static void hud_draw_plate(const char *text)
+{
+	int w = 8;
+	if (text) {
+		for (int i = 0; text[i]; i++)
+			w += 6;
+	}
+	if (w > 500)
+		w = 500;
+	uint16_t pixel = 0x8000 | 0x0842;
+	for (int row = 0; row < 8; row++) {
+		for (int col = 0; col < w; col++)
+			s_hudLine[row * 512 + col] = pixel;
+	}
+}
+
 static void hud_draw_text(int x, const char *text, uint16_t color)
 {
 	uint16_t pixel = (uint16_t)(0x8000 | (color & 0x7FFF));
@@ -270,8 +286,7 @@ static void present(const PspNdsFrame &frame, const UiState &ui, uint16_t *fb)
 	}
 
 	char overlay[96];
-	snprintf(overlay, sizeof(overlay), "FPS %d SKIP %d%s ARM9 %08X ARM7 %08X RAM %uK",
-		ui.fps, s_frameskip, s_adaptiveSkip ? "A" : "", pspnds_arm9_pc(), pspnds_arm7_pc(), (unsigned)(ui.freeRam / 1024));
+	snprintf(overlay, sizeof(overlay), "%d FPS", ui.fps);
 
 	if (gu_display_ready() && top && bot) {
 		gu_display_begin_frame();
@@ -286,6 +301,7 @@ static void present(const PspNdsFrame &frame, const UiState &ui, uint16_t *fb)
 
 		if (ui.hud) {
 			hud_clear_line();
+			hud_draw_plate(overlay);
 			hud_draw_text(4, overlay, 0x7FFF);
 			gu_display_draw_sprite5551(s_hudLine, 512, 8, 0, 260, 480, 8);
 		}

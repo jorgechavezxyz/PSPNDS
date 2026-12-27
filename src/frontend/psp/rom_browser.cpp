@@ -11,7 +11,8 @@ static uint16_t bgr555_to_565(uint16_t p)
 	unsigned r = p & 31;
 	unsigned g = (p >> 5) & 31;
 	unsigned b = (p >> 10) & 31;
-	return (uint16_t)(((r >> 0) << 11) | (g << 6) | b);
+	// PPSSPP's 565 framebuffer treats the high bits as blue.
+	return (uint16_t)((b << 11) | (g << 6) | r);
 }
 
 static void strip_ext_title(const char *name, char *out, size_t outSize)

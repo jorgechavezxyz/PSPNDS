@@ -236,6 +236,10 @@ build/psp/%.S.o: %.S
 	@mkdir -p $(dir $@)
 	$(PSP_CC) $(PSP_CFLAGS) -c $< -o $@
 
+build/psp/src/frontend/psp/ui.cpp.o: src/frontend/psp/ui.cpp src/frontend/psp/ui_font.h
+	@mkdir -p $(dir $@)
+	$(PSP_CXX) $(PSP_FLAGS) -c $< -o $@
+
 build/psp/src/frontend/psp/main.cpp.o: src/frontend/psp/main.cpp
 	@mkdir -p $(dir $@)
 	$(PSP_CXX) $(PSP_FLAGS) -c $< -o $@
