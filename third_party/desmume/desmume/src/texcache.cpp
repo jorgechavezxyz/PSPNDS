@@ -18,6 +18,7 @@
 */
 
 #include <string.h>
+#include <stdint.h>
 #include <algorithm>
 #include <assert.h>
 
@@ -1752,7 +1753,18 @@ void NDSTextureUnpackA5I3(const size_t srcSize, const u8 *__restrict srcData, co
 #endif
 }
 
+#ifdef PSP
+static inline u16 pspnds_tex_read16(const void *p)
+{
+	const u8 *b = (const u8 *)p;
+	if ((((uintptr_t)b) & 1u) == 0)
+		return *(const u16 *)b;
+	return (u16)(b[0] | (b[1] << 8));
+}
+#define PAL4X4(offset) ( LE_TO_LOCAL_16( pspnds_tex_read16( MMU.texInfo.texPalSlot[((palAddress + (offset)*2)>>14)&0x7] + ((palAddress + (offset)*2)&0x3FFF) ) ) & 0x7FFF )
+#else
 #define PAL4X4(offset) ( LE_TO_LOCAL_16( *(u16*)( MMU.texInfo.texPalSlot[((palAddress + (offset)*2)>>14)&0x7] + ((palAddress + (offset)*2)&0x3FFF) ) ) & 0x7FFF )
+#endif
 
 template <TextureStoreUnpackFormat TEXCACHEFORMAT>
 void NDSTextureUnpack4x4(const size_t srcSize, const u32 *__restrict srcData, const u16 *__restrict srcIndex, const u32 palAddress, const u32 sizeX, const u32 sizeY, u32 *__restrict dstBuffer)

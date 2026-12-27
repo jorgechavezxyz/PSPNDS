@@ -514,8 +514,15 @@ int DecryptSecureArea(u8 *romheader, u8 *secure)
 		//// write secure 0x800
 		//memcpy(romdata+0x4000,data,0x800);
 
-		if (!decrypt_arm9(*(u32 *)header->gamecode, secure))
-			return -1;
+		{
+			const u8 *gamecode = (const u8 *)header->gamecode;
+			u32 gamecodeValue = (u32)gamecode[0]
+				| ((u32)gamecode[1] << 8)
+				| ((u32)gamecode[2] << 16)
+				| ((u32)gamecode[3] << 24);
+			if (!decrypt_arm9(gamecodeValue, secure))
+				return -1;
+		}
 
 		printf("Decrypted.\n");
 		return 1;
@@ -547,7 +554,14 @@ bool EncryptSecureArea(u8 *romheader, u8 *secure)
 		//// write secure 0x800
 		//memcpy(romdata+0x4000,data,0x800);
 
-		encrypt_arm9(*(u32 *)header->gamecode, secure);
+		{
+			const u8 *gamecode = (const u8 *)header->gamecode;
+			u32 gamecodeValue = (u32)gamecode[0]
+				| ((u32)gamecode[1] << 8)
+				| ((u32)gamecode[2] << 16)
+				| ((u32)gamecode[3] << 24);
+			encrypt_arm9(gamecodeValue, secure);
+		}
 
 		printf("Encrypted.\n");
 	}

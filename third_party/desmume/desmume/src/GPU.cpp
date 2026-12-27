@@ -36,6 +36,19 @@
 #include "debug.h"
 #include "NDSSystem.h"
 #include "matrix.h"
+#ifdef PSP
+#include "vfpu_ops.h"
+#include "psp_mmu.h"
+#include <stdint.h>
+
+static inline u16 pspnds_gpu_read16(const void *p)
+{
+	const u8 *b = (const u8 *)p;
+	if ((((uintptr_t)b) & 1u) == 0)
+		return *(const u16 *)b;
+	return (u16)(b[0] | (b[1] << 8));
+}
+#endif
 #include "emufile.h"
 #include "utils/task.h"
 
@@ -126,7 +139,11 @@ template<bool EXTPAL>
 FORCEINLINE void rot_tiled_16bit_entry(const s32 auxX, const s32 auxY, const int lg, const u32 map, const u32 tile, const u16 *__restrict pal, u8 &outIndex, u16 &outColor)
 {
 	TILEENTRY tileentry;
+#ifdef PSP
+	tileentry.val = LE_TO_LOCAL_16(pspnds_gpu_read16(MMU_gpu_map(map + (((auxX>>3) + (auxY>>3) * (lg>>3))<<1))));
+#else
 	tileentry.val = LE_TO_LOCAL_16( *(u16 *)MMU_gpu_map(map + (((auxX>>3) + (auxY>>3) * (lg>>3))<<1)) );
+#endif
 	
 	const u16 x = ((tileentry.bits.HFlip) ? 7 - (auxX) : (auxX)) & 0x0007;
 	const u16 y = ((tileentry.bits.VFlip) ? 7 - (auxY) : (auxY)) & 0x0007;
@@ -143,7 +160,11 @@ FORCEINLINE void rot_256_map(const s32 auxX, const s32 auxY, const int lg, const
 
 FORCEINLINE void rot_BMP_map(const s32 auxX, const s32 auxY, const int lg, const u32 map, const u32 tile, const u16 *__restrict pal, u8 &outIndex, u16 &outColor)
 {
+#ifdef PSP
+	outColor = LE_TO_LOCAL_16(pspnds_gpu_read16(MMU_gpu_map(map + ((auxX + auxY * lg) << 1))));
+#else
 	outColor = LE_TO_LOCAL_16( *(u16 *)MMU_gpu_map(map + ((auxX + auxY * lg) << 1)) );
+#endif
 	outIndex = ((outColor & 0x8000) == 0) ? 0 : 1;
 }
 
@@ -1229,7 +1250,11 @@ TILEENTRY GPUEngineBase::_GetTileEntry(const u32 tileMapAddress, const u16 xOffs
 	const u16 tmp = (xOffset & layerWidthMask) >> 3;
 	u32 mapinfo = tileMapAddress + (tmp & 0x1F) * 2;
 	if (tmp > 31) mapinfo += 32*32*2;
+#ifdef PSP
+	theTileEntry.val = LOCAL_TO_LE_16(pspnds_gpu_read16(MMU_gpu_map(mapinfo)));
+#else
 	theTileEntry.val = LOCAL_TO_LE_16( *(u16 *)MMU_gpu_map(mapinfo) );
+#endif
 	
 	return theTileEntry;
 }
@@ -1420,7 +1445,11 @@ void GPUEngineBase::_CompositeVRAMLineDeferred(GPUEngineCompositorInfo &compInfo
 		}
 		else
 		{
+#ifdef PSP
+			const u16 srcColor16 = LE_TO_LOCAL_16(pspnds_gpu_read16((const u16 *)vramColorPtr + i));
+#else
 			const u16 srcColor16 = LE_TO_LOCAL_16(((u16 *)vramColorPtr)[i]);
+#endif
 			if ( (LAYERTYPE != GPULayerType_OBJ) && ((srcColor16 & 0x8000) == 0) )
 			{
 				continue;
@@ -1810,19 +1839,23 @@ void GPUEngineBase::_RenderSpriteBMP(GPUEngineCompositorInfo &compInfo,
 									 const u8 spriteAlpha, const OBJMode objMode, const u8 prio, const u8 spriteNum,
 									 u16 *__restrict dst, u8 *__restrict dst_alpha, u8 *__restrict typeTab, u8 *__restrict prioTab)
 {
-	const u16 *__restrict vramBuffer = (u16 *)MMU_gpu_map(objAddress);
+	const u8 *__restrict vramBuffer = (u8 *)MMU_gpu_map(objAddress);
 	size_t i = 0;
 	
 #ifdef USEMANUALVECTORIZATION
 	if (readXStep == 1)
 	{
-		i = this->_RenderSpriteBMP_LoopOp<ISDEBUGRENDER>(length, spriteAlpha, prio, spriteNum, vramBuffer, frameX, spriteX, dst, dst_alpha, typeTab, prioTab);
+		i = this->_RenderSpriteBMP_LoopOp<ISDEBUGRENDER>(length, spriteAlpha, prio, spriteNum, (const u16 *)vramBuffer, frameX, spriteX, dst, dst_alpha, typeTab, prioTab);
 	}
 #endif
 	
 	for (; i < length; i++, frameX++, spriteX+=readXStep)
 	{
-		const u16 vramColor = LE_TO_LOCAL_16(vramBuffer[spriteX]);
+#ifdef PSP
+		const u16 vramColor = LE_TO_LOCAL_16(pspnds_gpu_read16(vramBuffer + ((size_t)spriteX << 1)));
+#else
+		const u16 vramColor = LE_TO_LOCAL_16(((const u16 *)vramBuffer)[spriteX]);
+#endif
 		this->_RenderSpriteUpdatePixel<ISDEBUGRENDER, true>(compInfo, frameX, &vramColor, spriteAlpha+1, OBJMode_Bitmap, prio, spriteNum, dst, dst_alpha, typeTab, prioTab);
 	}
 }
@@ -2137,8 +2170,12 @@ void GPUEngineBase::_SpriteRenderPerform(GPUEngineCompositorInfo &compInfo, u16 
 						}
 						
 						const u32 vramAddress = objAddress + (objOffset << 1);
+#ifdef PSP
+						const u16 vramColor = LE_TO_LOCAL_16(pspnds_gpu_read16(MMU_gpu_map(vramAddress)));
+#else
 						const u16 *vramBuffer = (u16 *)MMU_gpu_map(vramAddress);
 						const u16 vramColor = LE_TO_LOCAL_16(*vramBuffer);
+#endif
 						
 						this->_RenderSpriteUpdatePixel<ISDEBUGRENDER, true>(compInfo, frameX, &vramColor, spriteInfo.PaletteIndex, OBJMode_Bitmap, prio, spriteNum, dst, dst_alpha, typeTab, prioTab);
 					}
@@ -2575,7 +2612,11 @@ void GPUEngineBase::_RenderLine_LayerOBJ(GPUEngineCompositorInfo &compInfo, item
 							}
 							else
 							{
+#ifdef PSP
+								pixelop.Composite16<COMPOSITORMODE, OUTPUTFORMAT, GPULayerType_OBJ>(compInfo, pspnds_gpu_read16((const u16 *)vramColorPtr + dstX), enableColorEffect, this->_sprAlpha[compInfo.line.indexNative][srcX], this->_sprType[compInfo.line.indexNative][srcX]);
+#else
 								pixelop.Composite16<COMPOSITORMODE, OUTPUTFORMAT, GPULayerType_OBJ>(compInfo, ((u16 *)vramColorPtr)[dstX], enableColorEffect, this->_sprAlpha[compInfo.line.indexNative][srcX], this->_sprType[compInfo.line.indexNative][srcX]);
+#endif
 							}
 						}
 					}
@@ -4158,12 +4199,20 @@ void GPUEngineA::_RenderLine_DispCapture_Copy(const GPUEngineLineInfo &lineInfo,
 				switch (COLORFORMAT)
 				{
 					case NDSColorFormat_BGR555_Rev:
+#ifdef PSP
+						vfpu_memcpy((u16 *)dst + (l * lineInfo.widthCustom), dst, captureLengthExt * sizeof(u16));
+#else
 						memcpy((u16 *)dst + (l * lineInfo.widthCustom), dst, captureLengthExt * sizeof(u16));
+#endif
 						break;
 						
 					case NDSColorFormat_BGR666_Rev:
 					case NDSColorFormat_BGR888_Rev:
+#ifdef PSP
+						vfpu_memcpy((u32 *)dst + (l * lineInfo.widthCustom), dst, captureLengthExt * sizeof(u32));
+#else
 						memcpy((u32 *)dst + (l * lineInfo.widthCustom), dst, captureLengthExt * sizeof(u32));
+#endif
 						break;
 				}
 			}
@@ -4944,6 +4993,37 @@ GPUEngineB* GPUSubsystem::GetEngineSub()
 	return this->_engineSub;
 }
 
+void GPUEngineBase::RebindMMU()
+{
+#ifdef PSP
+	this->_IORegisterMap = (GPU_IOREG *)pspnds_adjust_ptr(this->_IORegisterMap);
+	this->_paletteBG = (u16 *)pspnds_adjust_ptr(this->_paletteBG);
+	this->_paletteOBJ = (u16 *)pspnds_adjust_ptr(this->_paletteOBJ);
+	this->_oamList = (OAMAttributes *)pspnds_adjust_ptr(this->_oamList);
+	for (int i = 0; i < 4; i++)
+	{
+		this->_BGLayer[i].extPalette = (u16 **)pspnds_adjust_ptr(this->_BGLayer[i].extPalette);
+	}
+#endif
+}
+
+void GPUEngineA::RebindMMU()
+{
+	GPUEngineBase::RebindMMU();
+#ifdef PSP
+	for (int i = 0; i < 4; i++)
+		this->_VRAMNativeBlockPtr[i] = (u16 *)pspnds_adjust_ptr(this->_VRAMNativeBlockPtr[i]);
+#endif
+}
+
+void GPUSubsystem::RebindMMU()
+{
+	if (this->_engineMain)
+		this->_engineMain->RebindMMU();
+	if (this->_engineSub)
+		this->_engineSub->RebindMMU();
+}
+
 NDSDisplay* GPUSubsystem::GetDisplayMain()
 {
 	return this->_display[NDSDisplayID_Main];
@@ -5123,8 +5203,11 @@ void GPUSubsystem::_ApplyFramebufferSettings()
 	this->_engineSub->RenderLineClearAsyncFinish();
 	this->AsyncSetupEngineBuffersFinish();
 	
-	CurrentRenderer->RenderFinish();
-	CurrentRenderer->SetRenderNeedsFinish(false);
+	if (CurrentRenderer != NULL)
+	{
+		CurrentRenderer->RenderFinish();
+		CurrentRenderer->SetRenderNeedsFinish(false);
+	}
 	
 	const bool didWidthNativeStateChange  = ( didWidthChange  && ((w == GPU_FRAMEBUFFER_NATIVE_WIDTH)  || (this->_displayInfo.customWidth  == GPU_FRAMEBUFFER_NATIVE_WIDTH)) );
 	const bool didHeightNativeStateChange = ( didHeightChange && ((h == GPU_FRAMEBUFFER_NATIVE_HEIGHT) || (this->_displayInfo.customHeight == GPU_FRAMEBUFFER_NATIVE_HEIGHT)) );
@@ -5152,12 +5235,12 @@ void GPUSubsystem::_ApplyFramebufferSettings()
 	
 	this->_AllocateFramebuffers(colorFormat, w, h, pageCount);
 	
-	if (didWidthChange || didHeightChange)
+	if ((didWidthChange || didHeightChange) && (BaseRenderer != NULL))
 	{
 		BaseRenderer->SetFramebufferSize(w, h);
 	}
 	
-	if (CurrentRenderer != BaseRenderer)
+	if ((CurrentRenderer != NULL) && (CurrentRenderer != BaseRenderer))
 	{
 		if (didColorFormatChange)
 		{
@@ -6308,7 +6391,11 @@ void NDSDisplay::ResolveFramebufferToCustom(NDSDisplayInfo &mutableInfo)
 		switch (mutableInfo.colorFormat)
 		{
 			case NDSColorFormat_BGR555_Rev:
+#ifdef PSP
+				vfpu_memcpy(this->_customBuffer, this->_nativeBuffer16, GPU_FRAMEBUFFER_NATIVE_WIDTH * GPU_FRAMEBUFFER_NATIVE_HEIGHT * sizeof(u16));
+#else
 				memcpy(this->_customBuffer, this->_nativeBuffer16, GPU_FRAMEBUFFER_NATIVE_WIDTH * GPU_FRAMEBUFFER_NATIVE_HEIGHT * sizeof(u16));
+#endif
 				break;
 				
 			case NDSColorFormat_BGR666_Rev:

@@ -24,6 +24,9 @@
 
 #include "types.h"
 #include "mem.h"
+#ifdef PSP
+#include "vfpu_ops.h"
+#endif
 
 #ifdef ENABLE_SSE
 #include <xmmintrin.h>
@@ -902,7 +905,9 @@ static void memset_u16(void *dst, const u16 val, const size_t elementCount)
 template <size_t ELEMENTCOUNT>
 static void memset_u16_fast(void *dst, const u16 val)
 {
-#ifdef HOST_64
+#ifdef PSP
+	vfpu_clear16((uint16_t *)dst, val, (int)ELEMENTCOUNT);
+#elif defined(HOST_64)
 	u64 *dst_u64 = (u64 *)dst;
 	const u64 val_u64 = ((u64)val << 48) | ((u64)val << 32) | ((u64)val << 16) | (u64)val;
 	MACRODO_N(ELEMENTCOUNT / (sizeof(val_u64) / sizeof(val)), (dst_u64[(X)] = val_u64));
@@ -953,13 +958,21 @@ static void memset_u32_fast(void *dst, const u32 val)
 template <size_t VECLENGTH>
 static void stream_copy_fast(void *__restrict dst, const void *__restrict src)
 {
+#ifdef PSP
+	vfpu_memcpy(dst, src, (unsigned)VECLENGTH);
+#else
 	memcpy(dst, src, VECLENGTH);
+#endif
 }
 
 template <size_t VECLENGTH>
 static void buffer_copy_fast(void *__restrict dst, const void *__restrict src)
 {
+#ifdef PSP
+	vfpu_memcpy(dst, src, (unsigned)VECLENGTH);
+#else
 	memcpy(dst, src, VECLENGTH);
+#endif
 }
 
 static void buffer_copy_or_constant_s8(void *__restrict dst, const void *__restrict src, const size_t vecLength, const s8 c)
@@ -1026,7 +1039,14 @@ static void buffer_copy_or_constant_s16(void *__restrict dst, const void *__rest
 	s32 *dst_32 = (s32 *)dst;
 	const s32 c_16x2 = (NEEDENDIANSWAP) ? (s32)LE_TO_LOCAL_16(c) : (s32)c;
 	const s32 c_32 = (c_16x2 << 16) | c_16x2;
-	
+
+#ifdef PSP
+	if (NEEDENDIANSWAP)
+		vfpu_copy_or16_swap(dst, src, (unsigned)vecLength, (uint16_t)c_16x2);
+	else
+		vfpu_copy_or16(dst, src, (unsigned)vecLength, (uint16_t)c);
+	return;
+#endif
 	for (size_t i = 0; i < vecLength; i+=sizeof(s32))
 	{
 		if (NEEDENDIANSWAP)
@@ -1067,6 +1087,13 @@ static void buffer_copy_or_constant_s16_fast(void *__restrict dst, const void *_
 	const s32 c_16x2 = (NEEDENDIANSWAP) ? (s32)LE_TO_LOCAL_16(c) : (s32)c;
 	const s32 c_32 = (c_16x2 << 16) | c_16x2;
 	
+#ifdef PSP
+	if (NEEDENDIANSWAP)
+		vfpu_copy_or16_swap(dst, src, (unsigned)VECLENGTH, (uint16_t)c_16x2);
+	else
+		vfpu_copy_or16(dst, src, (unsigned)VECLENGTH, (uint16_t)c);
+	return;
+#endif
 	for (size_t i = 0; i < VECLENGTH; i+=sizeof(s32))
 	{
 		if (NEEDENDIANSWAP)

@@ -87,7 +87,8 @@ public:
 
 	virtual void post_fakeboot(int PROCNUM)
 	{
-		mSelectedImplementation->post_fakeboot(PROCNUM);
+		if (mSelectedImplementation)
+			mSelectedImplementation->post_fakeboot(PROCNUM);
 	}
 
 	virtual void savestate(EMUFILE &os)

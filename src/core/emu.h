@@ -20,6 +20,9 @@ struct PspNdsPad {
 
 bool pspnds_init(const char *romPath, const char *saveDir);
 void pspnds_shutdown();
+void pspnds_configure_offload(int enableOffload, int arm7Parallel);
+bool pspnds_reconfigure(int enableOffload, int arm7Parallel, int enable3d);
+const char *pspnds_worker_backend_name();
 bool pspnds_run_frame(const PspNdsPad &pad);
 const PspNdsFrame &pspnds_frame();
 bool pspnds_dump_frames(const char *topPath, const char *bottomPath);

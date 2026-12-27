@@ -6,6 +6,7 @@
 
 #ifdef PSP
 #include "emu.h"
+#include "hw_mark.h"
 #endif
 
 static const size_t kPageSize = 32 * 1024;
@@ -76,6 +77,9 @@ uint32_t rom_pager_misses()
 
 void *rom_pager_open(const char *path)
 {
+#ifdef PSP
+	pspnds_hw_mark("pager-open");
+#endif
 	FILE *fp = fopen(path, "rb");
 	if (!fp) {
 		printf("rom_pager_open: fopen failed for %s\n", path ? path : "(null)");
@@ -136,6 +140,9 @@ void *rom_pager_open(const char *path)
 	printf("rom_pager_open: %s size=%u cache=%u pages=%u\n",
 		path, file->size, (unsigned)s_cached, (unsigned)file->pageCount);
 	fseek(fp, 0, SEEK_SET);
+#ifdef PSP
+	pspnds_hw_mark("pager-ready");
+#endif
 	return file;
 }
 

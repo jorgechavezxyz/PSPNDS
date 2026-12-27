@@ -3,6 +3,11 @@
 #include "jit/mips_jit.h"
 #include "gu_display.h"
 #include "vfpu_ops.h"
+#include "op_hist.h"
+#include "me_worker.h"
+#include "psp_offload.h"
+#include "rom_browser.h"
+#include "ui.h"
 
 #include <pspkernel.h>
 #include <pspdisplay.h>
@@ -17,12 +22,13 @@
 
 PSP_MODULE_INFO("PSPNDS", 0, 0, 1);
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
+PSP_MAIN_THREAD_STACK_SIZE_KB(1024);
 PSP_HEAP_SIZE_KB(-1024);
 
 #define BUF_WIDTH 512
 #define SCR_WIDTH 480
 #define SCR_HEIGHT 272
-#define MAX_ROMS 128
+#define MAX_ROMS PSPNDS_MAX_ROMS
 
 static int s_running = 1;
 static int s_frameskip = 1;
@@ -62,11 +68,7 @@ struct UiState {
 	int fps;
 	bool stylusDown;
 	size_t freeRam;
-};
-
-struct RomEntry {
-	char path[512];
-	char name[128];
+	bool hud;
 };
 
 static uint16_t rgb555_to_565(uint16_t p)
@@ -180,32 +182,7 @@ static void dirname_of(const char *path, char *out, size_t outSize)
 
 static int scan_roms(RomEntry *roms, int maxRoms)
 {
-	const char *dirs[] = {
-		"ROMS",
-		"ms0:/PSP/GAME/PSPNDS/ROMS",
-		"host0:/ROMS",
-		NULL
-	};
-	int count = 0;
-	for (int d = 0; dirs[d] && count < maxRoms; d++) {
-		DIR *dir = opendir(dirs[d]);
-		if (!dir)
-			continue;
-		struct dirent *ent;
-		while ((ent = readdir(dir)) != NULL && count < maxRoms) {
-			const char *name = ent->d_name;
-			size_t n = strlen(name);
-			if (n > 4 && (!strcasecmp(name + n - 4, ".nds"))) {
-				snprintf(roms[count].path, sizeof(roms[count].path), "%s/%s", dirs[d], name);
-				snprintf(roms[count].name, sizeof(roms[count].name), "%s", name);
-				count++;
-			}
-		}
-		closedir(dir);
-		if (count > 0)
-			break;
-	}
-	return count;
+	return rom_browser_scan(roms, maxRoms);
 }
 
 static void present_fb(uint16_t *fb)
@@ -215,38 +192,33 @@ static void present_fb(uint16_t *fb)
 	sceDisplayWaitVblankStart();
 }
 
-static int browse_roms(uint16_t *fb, RomEntry *roms, int romCount)
-{
-	int selected = 0;
-	SceCtrlData pad, prev = {};
-	while (s_running) {
-		sceCtrlReadBufferPositive(&pad, 1);
-		unsigned pressed = pad.Buttons & ~prev.Buttons;
-		prev = pad;
-		if ((pressed & PSP_CTRL_DOWN) && selected + 1 < romCount)
-			selected++;
-		if ((pressed & PSP_CTRL_UP) && selected > 0)
-			selected--;
-		if (pressed & PSP_CTRL_CROSS)
-			return selected;
-		if (pressed & PSP_CTRL_CIRCLE)
-			return -1;
+static bool file_present(const char *path);
 
-		clear_fb(fb, 0x0000);
-		draw_text(fb, 16, 12, "PSPNDS  ROM browser", 0xFFFF);
-		draw_text(fb, 16, 24, "UP/DOWN select   CROSS load   CIRCLE quit", 0xBDF7);
-		if (romCount == 0) {
-			draw_text(fb, 16, 48, "No .nds files in ROMS/", 0xF800);
-		} else {
-			int first = selected > 10 ? selected - 10 : 0;
-			for (int i = 0; i < 16 && first + i < romCount; i++) {
-				uint16_t color = (first + i == selected) ? 0x07E0 : 0xFFFF;
-				draw_text(fb, 24, 48 + i * 12, roms[first + i].name, color);
-			}
-		}
-		present_fb(fb);
+static bool autoload_requested()
+{
+	return file_present("pspnds-autoload")
+		|| file_present("ms0:/PSP/GAME/PSPNDS/pspnds-autoload")
+		|| file_present("ef0:/PSP/GAME/PSPNDS/pspnds-autoload");
+}
+
+static void apply_ui_config(const UiConfig &cfg, UiState &ui)
+{
+	ui.layout = (Layout)cfg.layout;
+	s_frameskip = cfg.frameskip;
+	s_adaptiveSkip = cfg.adaptive != 0;
+	pspnds_set_3d_enabled(cfg.enable3d != 0);
+	pspnds_set_audio_mute(cfg.mute != 0);
+	ui.hud = cfg.hud != 0;
+}
+
+static void save_dir_for(const char *romPath, char *saveDir, size_t saveDirSize)
+{
+	dirname_of(romPath, saveDir, saveDirSize);
+	size_t saveLen = strlen(saveDir);
+	if (saveLen + 1 < saveDirSize && (saveLen == 0 || saveDir[saveLen - 1] != '/')) {
+		saveDir[saveLen] = '/';
+		saveDir[saveLen + 1] = 0;
 	}
-	return -1;
 }
 
 static uint16_t s_hudLine[512 * 8] __attribute__((aligned(16)));
@@ -312,9 +284,11 @@ static void present(const PspNdsFrame &frame, const UiState &ui, uint16_t *fb)
 			gu_display_draw_screen(bot, 224, 80);
 		}
 
-		hud_clear_line();
-		hud_draw_text(4, overlay, 0x7FFF);
-		gu_display_draw_sprite5551(s_hudLine, 512, 8, 0, 260, 480, 8);
+		if (ui.hud) {
+			hud_clear_line();
+			hud_draw_text(4, overlay, 0x7FFF);
+			gu_display_draw_sprite5551(s_hudLine, 512, 8, 0, 260, 480, 8);
+		}
 
 		if (ui.paused) {
 			hud_clear_line();
@@ -348,7 +322,8 @@ static void present(const PspNdsFrame &frame, const UiState &ui, uint16_t *fb)
 		}
 	}
 
-	draw_text(fb, 4, 260, overlay, 0xFFFF);
+	if (ui.hud)
+		draw_text(fb, 4, 260, overlay, 0xFFFF);
 
 	if (ui.paused) {
 		draw_text(fb, 16, 16, "PAUSED", 0xFFE0);
@@ -363,6 +338,295 @@ static void present(const PspNdsFrame &frame, const UiState &ui, uint16_t *fb)
 	sceDisplayWaitVblankStart();
 }
 
+static bool file_present(const char *path)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return false;
+	fclose(f);
+	return true;
+}
+
+static bool bench_requested()
+{
+	return file_present("pspnds-bench")
+		|| file_present("ms0:/PSP/GAME/PSPNDS-BENCH/pspnds-bench")
+		|| file_present("ef0:/PSP/GAME/PSPNDS-BENCH/pspnds-bench");
+}
+
+static int rom_rank(const char *name)
+{
+	if (!strcasecmp(name, "homebrew_pattern.nds"))
+		return 0;
+	if (!strcasecmp(name, "tetris_ds.nds"))
+		return 1;
+	if (!strcasecmp(name, "mario64ds.nds"))
+		return 2;
+	if (!strcasecmp(name, "castlevania_dos.nds"))
+		return 3;
+	return 10;
+}
+
+static void bench_status(uint16_t *fb, const char *line1, const char *line2, const char *line3)
+{
+	clear_fb(fb, 0x0000);
+	draw_text(fb, 16, 16, "PSPNDS hardware benchmark", 0xFFFF);
+	draw_text(fb, 16, 40, line1, 0x07E0);
+	if (line2)
+		draw_text(fb, 16, 56, line2, 0xFFFF);
+	if (line3)
+		draw_text(fb, 16, 72, line3, 0xBDF7);
+	draw_text(fb, 16, 248, "Leave it running. It writes a log and exits.", 0xBDF7);
+	present_fb(fb);
+}
+
+static void bench_flush(FILE *log)
+{
+	if (!log)
+		return;
+	fflush(log);
+	sceIoSync("ms0:", 0);
+}
+
+static void bench_save_dir(const char *romPath, char *saveDir, size_t saveDirSize)
+{
+	dirname_of(romPath, saveDir, saveDirSize);
+	size_t saveLen = strlen(saveDir);
+	if (saveLen + 1 < saveDirSize && (saveLen == 0 || saveDir[saveLen - 1] != '/')) {
+		saveDir[saveLen] = '/';
+		saveDir[saveLen + 1] = 0;
+	}
+}
+
+static void run_hwbench(uint16_t *fb)
+{
+	const bool quick = file_present("pspnds-bench-quick");
+	const int warmup = quick ? 8 : 45;
+	const int measure = quick ? 16 : 90;
+	FILE *log = fopen("pspnds-hwbench.txt", "w");
+	if (!log)
+		log = fopen("ms0:/PSP/GAME/PSPNDS-BENCH/pspnds-hwbench.txt", "w");
+	if (log) {
+		fprintf(log, "step=open\n");
+		bench_flush(log);
+	}
+
+	bench_status(fb, "Starting", me_worker_backend_name(), 0);
+	scePowerSetClockFrequency(333, 333, 166);
+	if (log) {
+		fprintf(log, "step=clock\n");
+		bench_flush(log);
+	}
+
+	unsigned dcacheUs = 0;
+	{
+		unsigned t0 = sceKernelGetSystemTimeLow();
+		for (int i = 0; i < 256; i++)
+			sceKernelDcacheWritebackInvalidateAll();
+		dcacheUs = sceKernelGetSystemTimeLow() - t0;
+	}
+	if (log) {
+		fprintf(log, "step=dcache dcache256_us=%u\n", dcacheUs);
+		bench_flush(log);
+	}
+
+	if (log) {
+		fprintf(log, "step=me-init-begin\n");
+		bench_flush(log);
+	}
+	bench_status(fb, "Media Engine init", "Leave it running if this stays up.", 0);
+	me_worker_init();
+	if (log) {
+		fprintf(log, "step=me-init-end worker=%s me=%d\n",
+			me_worker_backend_name(), me_worker_using_me() ? 1 : 0);
+		bench_flush(log);
+	}
+	bench_status(fb, "Media Engine ping", me_worker_backend_name(), 0);
+	unsigned pingUs = me_worker_ready() ? me_worker_ping_us(256) : 0;
+	if (log) {
+		fprintf(log, "step=me-ping ping256_us=%u timeout=%d\n",
+			pingUs, me_worker_timed_out());
+		bench_flush(log);
+	}
+
+	if (log) {
+		fprintf(log, "pspnds-hwbench clock=333 warmup=%d measure=%d quick=%d\n",
+			warmup, measure, quick ? 1 : 0);
+		fprintf(log, "worker=%s me=%d ping256_us=%u dcache256_us=%u free=%u\n",
+			me_worker_backend_name(),
+			me_worker_using_me() ? 1 : 0,
+			pingUs, dcacheUs, (unsigned)pspnds_probe_free_ram());
+		bench_flush(log);
+	}
+
+	static RomEntry roms[MAX_ROMS];
+	int romCount = scan_roms(roms, MAX_ROMS);
+	for (int i = 0; i < romCount; i++) {
+		for (int j = i + 1; j < romCount; j++) {
+			if (rom_rank(roms[j].name) < rom_rank(roms[i].name)) {
+				RomEntry tmp = roms[i];
+				roms[i] = roms[j];
+				roms[j] = tmp;
+			}
+		}
+	}
+	if (romCount > 4)
+		romCount = 4;
+
+	if (romCount == 0 && log) {
+		fprintf(log, "error=no-roms\n");
+		bench_flush(log);
+	}
+
+	struct BenchConfig {
+		const char *name;
+		int offload;
+		int arm7;
+		int use3d;
+	};
+	const BenchConfig configs[] = {
+		{ "serial_3d", 0, 0, 1 },
+		{ "raster_3d", 1, 0, 1 },
+		{ "arm7_3d", 1, 1, 1 },
+		{ "serial_no3d", 0, 0, 0 },
+	};
+
+	PspNdsPad pad = {};
+	for (int r = 0; r < romCount; r++) {
+		char saveDir[512];
+		bench_save_dir(roms[r].path, saveDir, sizeof(saveDir));
+		pspnds_shutdown();
+		pspnds_configure_offload(configs[0].offload, configs[0].arm7);
+		pspnds_set_3d_enabled(configs[0].use3d != 0);
+		if (log) {
+			fprintf(log, "loading rom=%s\n", roms[r].name);
+			bench_flush(log);
+			fclose(log);
+			log = NULL;
+		}
+		if (!pspnds_init(roms[r].path, saveDir)) {
+			log = fopen("pspnds-hwbench.txt", "a");
+			if (!log)
+				log = fopen("ms0:/PSP/GAME/PSPNDS-BENCH/pspnds-hwbench.txt", "a");
+			if (log) {
+				fprintf(log, "rom=%s error=%s\n", roms[r].name, pspnds_last_error());
+				bench_flush(log);
+			}
+			continue;
+		}
+		log = fopen("pspnds-hwbench.txt", "a");
+		if (!log)
+			log = fopen("ms0:/PSP/GAME/PSPNDS-BENCH/pspnds-hwbench.txt", "a");
+		if (log) {
+			fprintf(log, "init-ok rom=%s free=%u\n", roms[r].name, (unsigned)pspnds_probe_free_ram());
+			bench_flush(log);
+		}
+		pspnds_set_cpu_jit(mips_jit_available());
+		pspnds_set_frameskip(false);
+
+		for (int c = 0; c < 4; c++) {
+			char line[128];
+			snprintf(line, sizeof(line), "%s  %s", roms[r].name, configs[c].name);
+			bench_status(fb, line, "Running", 0);
+
+			if (log) {
+				fprintf(log, "starting rom=%s config=%s\n", roms[r].name, configs[c].name);
+				bench_flush(log);
+			}
+			if (log) {
+				fprintf(log, "mark=frames-begin rom=%s config=%s\n", roms[r].name, configs[c].name);
+				bench_flush(log);
+			}
+			if (log) {
+				fclose(log);
+				log = NULL;
+			}
+			if (c > 0 && !pspnds_reconfigure(configs[c].offload, configs[c].arm7, configs[c].use3d)) {
+				log = fopen("pspnds-hwbench.txt", "a");
+				if (!log)
+					log = fopen("ms0:/PSP/GAME/PSPNDS-BENCH/pspnds-hwbench.txt", "a");
+				if (log) {
+					fprintf(log, "rom=%s config=%s error=reconfigure\n",
+						roms[r].name, configs[c].name);
+					bench_flush(log);
+				}
+				continue;
+			}
+			log = fopen("pspnds-hwbench.txt", "a");
+			if (!log)
+				log = fopen("ms0:/PSP/GAME/PSPNDS-BENCH/pspnds-hwbench.txt", "a");
+			if (log) {
+				fprintf(log, "mark=reconfigure-done rom=%s config=%s\n", roms[r].name, configs[c].name);
+				bench_flush(log);
+			}
+			pspnds_set_frameskip(false);
+
+			for (int f = 0; f < warmup; f++)
+				pspnds_run_frame(pad);
+			if (log) {
+				fprintf(log, "mark=warmup-done rom=%s config=%s\n", roms[r].name, configs[c].name);
+				bench_flush(log);
+			}
+			{
+				unsigned cpuUs = 0, spuUs = 0, frames = 0;
+				pspnds_profile_snapshot(&cpuUs, &spuUs, &frames);
+			}
+
+			unsigned cpuAcc = 0, spuAcc = 0, gpu2dAcc = 0, gpu3dAcc = 0;
+			unsigned jitCAcc = 0, jitIAcc = 0;
+			unsigned t0 = sceKernelGetSystemTimeLow();
+			for (int f = 0; f < measure; f++) {
+				pspnds_run_frame(pad);
+				unsigned cpuUs = 0, spuUs = 0, gpu2dUs = 0, gpu3dUs = 0;
+				unsigned jitC = 0, jitI = 0, frames = 0;
+				pspnds_profile_snapshot_ex(&cpuUs, &spuUs, &gpu2dUs, &gpu3dUs, &jitC, &jitI, &frames);
+				cpuAcc += cpuUs;
+				spuAcc += spuUs;
+				gpu2dAcc += gpu2dUs;
+				gpu3dAcc += gpu3dUs;
+				jitCAcc += jitC;
+				jitIAcc += jitI;
+			}
+			unsigned elapsed = sceKernelGetSystemTimeLow() - t0;
+			unsigned fps100 = elapsed ? (unsigned)((measure * 100000000ull) / elapsed) : 0;
+
+			if (log) {
+				fprintf(log,
+					"rom=%s config=%s worker=%s me=%d offload=%d arm7=%d 3d=%d frames=%d elapsed_us=%u fps100=%u cpu_us=%u gpu2d_us=%u gpu3d_us=%u spu_us=%u jit_compiled=%u jit_interpreted=%u arm9=%08x arm7=%08x free=%u cache=%u hits=%u misses=%u\n",
+					roms[r].name, configs[c].name, pspnds_worker_backend_name(),
+					psp_offload_using_me() ? 1 : 0,
+					configs[c].offload, configs[c].arm7, configs[c].use3d,
+					measure, elapsed, fps100, cpuAcc, gpu2dAcc, gpu3dAcc, spuAcc,
+					jitCAcc, jitIAcc, pspnds_arm9_pc(), pspnds_arm7_pc(),
+					(unsigned)pspnds_probe_free_ram(),
+					(unsigned)rom_pager_cached_bytes(),
+					rom_pager_hits(), rom_pager_misses());
+				bench_flush(log);
+			}
+
+			snprintf(line, sizeof(line), "%s  %u.%02u FPS", configs[c].name, fps100 / 100, fps100 % 100);
+			bench_status(fb, roms[r].name, line, 0);
+		}
+		pspnds_shutdown();
+	}
+
+	if (log) {
+		fprintf(log, "done=1\n");
+		bench_flush(log);
+		fclose(log);
+	}
+	FILE *done = fopen("pspnds-hwbench.done", "w");
+	if (done) {
+		fprintf(done, "ok\n");
+		fflush(done);
+		fclose(done);
+	}
+	sceIoSync("ms0:", 0);
+
+	bench_status(fb, "Benchmark complete", "pspnds-hwbench.txt written", "You can power off and reinsert the card.");
+	sceKernelDelayThread(3 * 1000 * 1000);
+}
+
 int main(int argc, char **argv)
 {
 	setup_callbacks();
@@ -373,229 +637,278 @@ int main(int argc, char **argv)
 	uint16_t *fb = (uint16_t *)(0x44000000);
 	sceDisplaySetMode(0, SCR_WIDTH, SCR_HEIGHT);
 	sceDisplaySetFrameBuf(fb, BUF_WIDTH, PSP_DISPLAY_PIXEL_FORMAT_565, PSP_DISPLAY_SETBUF_NEXTFRAME);
+	ui_set_framebuffer(fb);
 
-	RomEntry roms[MAX_ROMS];
+	if (bench_requested()) {
+		run_hwbench(fb);
+		me_worker_shutdown();
+		sceKernelExitGame();
+		return 0;
+	}
+
+	UiConfig cfg;
+	ui_config_load(&cfg);
+	static RomEntry roms[MAX_ROMS];
 	int romCount = scan_roms(roms, MAX_ROMS);
-	char romPath[512] = {};
-	if (argc > 1) {
-		snprintf(romPath, sizeof(romPath), "%s", argv[1]);
-	} else if (romCount == 1) {
-		snprintf(romPath, sizeof(romPath), "%s", roms[0].path);
-	} else {
-		int choice = browse_roms(fb, roms, romCount);
-		if (choice < 0) {
-			sceKernelExitGame();
-			return 0;
-		}
-		snprintf(romPath, sizeof(romPath), "%s", roms[choice].path);
-	}
-
-	uint32_t romSize = 0;
-	if (!rom_pager_probe(romPath, &romSize)) {
-		clear_fb(fb, 0);
-		draw_text(fb, 16, 16, "PSPNDS: cannot open ROM", 0xF800);
-		draw_text(fb, 16, 28, romPath, 0xFFFF);
-		present_fb(fb);
-		sceKernelSleepThread();
-	}
-
-	char saveDir[512];
-	dirname_of(romPath, saveDir, sizeof(saveDir));
-	size_t saveLen = strlen(saveDir);
-	if (saveLen + 1 < sizeof(saveDir) && (saveLen == 0 || saveDir[saveLen - 1] != '/')) {
-		saveDir[saveLen] = '/';
-		saveDir[saveLen + 1] = 0;
-	}
-
-	printf("PSPNDS: init rom=%s size=%u save=%s\n", romPath, romSize, saveDir);
-	if (!pspnds_init(romPath, saveDir)) {
-		clear_fb(fb, 0);
-		draw_text(fb, 16, 16, "PSPNDS init failed", 0xF800);
-		draw_text(fb, 16, 28, pspnds_last_error(), 0xFFFF);
-		present_fb(fb);
-		sceKernelSleepThread();
-	}
-
-	gu_display_init();
-	fb = gu_display_framebuffer();
-
-	pspnds_set_cpu_jit(mips_jit_available());
-
-	UiState ui = {};
-	ui.layout = LAYOUT_STACKED;
-	ui.cursorX = 320;
-	ui.cursorY = 160;
-	ui.freeRam = pspnds_free_ram();
-
-	SceCtrlData pad, prev = {};
-	u32 lastTick = sceKernelGetSystemTimeLow();
-	int fpsFrames = 0;
-	size_t peakUsedHint = 0;
+	const bool argvRom = (argc > 1 && argv[1] && strlen(argv[1]) > 4 &&
+		!strcasecmp(argv[1] + strlen(argv[1]) - 4, ".nds"));
+	const bool oneShot = argvRom || autoload_requested();
 
 	while (s_running) {
-		sceCtrlReadBufferPositive(&pad, 1);
-		unsigned pressed = pad.Buttons & ~prev.Buttons;
-		prev = pad;
-
-		if ((pressed & PSP_CTRL_HOME) ||
-			((pad.Buttons & PSP_CTRL_START) && (pad.Buttons & PSP_CTRL_SELECT) &&
-				((pressed & PSP_CTRL_START) || (pressed & PSP_CTRL_SELECT) || (pressed & PSP_CTRL_LTRIGGER))))
-			ui.paused = !ui.paused;
-
-		if (ui.paused) {
-			if ((pressed & PSP_CTRL_TRIANGLE) && (pad.Buttons & PSP_CTRL_SQUARE))
-				pspnds_set_3d_enabled(!pspnds_3d_enabled());
-			else if (pressed & PSP_CTRL_TRIANGLE)
-				ui.layout = LAYOUT_STACKED;
-			if ((pressed & PSP_CTRL_SQUARE) && !(pad.Buttons & PSP_CTRL_TRIANGLE))
-				ui.layout = LAYOUT_SWAPPED;
-			if (pressed & PSP_CTRL_CIRCLE)
-				ui.layout = LAYOUT_TOP;
-			if (pressed & PSP_CTRL_CROSS)
-				ui.layout = LAYOUT_BOTTOM;
-			if (pressed & PSP_CTRL_SELECT)
-				pspnds_set_audio_mute(!pspnds_audio_muted());
-			if ((pressed & PSP_CTRL_LTRIGGER) && s_frameskip > 0) {
-				s_frameskip--;
-				s_adaptiveSkip = false;
-			}
-			if ((pressed & PSP_CTRL_RTRIGGER) && s_frameskip < 3) {
-				s_frameskip++;
-				s_adaptiveSkip = false;
-			}
-			if (pressed & PSP_CTRL_START)
-				ui.paused = false;
-		}
-
-		PspNdsPad nds = {};
-		bool stylusMode = (pad.Buttons & PSP_CTRL_SELECT) != 0 && !ui.paused;
-		if (!stylusMode) {
-			nds.up = pad.Buttons & PSP_CTRL_UP;
-			nds.down = pad.Buttons & PSP_CTRL_DOWN;
-			nds.left = pad.Buttons & PSP_CTRL_LEFT;
-			nds.right = pad.Buttons & PSP_CTRL_RIGHT;
-			nds.select = pad.Buttons & PSP_CTRL_SELECT;
+		char romPath[512] = {};
+		const RomEntry *chosen = 0;
+		if (argvRom) {
+			snprintf(romPath, sizeof(romPath), "%s", argv[1]);
+		} else if (oneShot && romCount > 0) {
+			chosen = &roms[0];
+			snprintf(romPath, sizeof(romPath), "%s", chosen->path);
 		} else {
-			ui.cursorX += ((int)pad.Lx - 128) / 24;
-			ui.cursorY += ((int)pad.Ly - 128) / 24;
-			if (ui.layout == LAYOUT_BOTTOM || ui.layout == LAYOUT_TOP) {
-				if (ui.cursorX < 112) ui.cursorX = 112;
-				if (ui.cursorX > 367) ui.cursorX = 367;
-				if (ui.cursorY < 40) ui.cursorY = 40;
-				if (ui.cursorY > 231) ui.cursorY = 231;
-				nds.touchX = (uint16_t)(ui.cursorX - 112);
-				nds.touchY = (uint16_t)(ui.cursorY - 40);
-			} else {
-				int originX = (ui.layout == LAYOUT_SWAPPED) ? 0 : 224;
-				int originY = (ui.layout == LAYOUT_SWAPPED) ? 0 : 80;
-				if (ui.layout == LAYOUT_SWAPPED) {
-					if (ui.cursorX < 0) ui.cursorX = 0;
-					if (ui.cursorX > 255) ui.cursorX = 255;
-					if (ui.cursorY < 0) ui.cursorY = 0;
-					if (ui.cursorY > 191) ui.cursorY = 191;
-				} else {
-					if (ui.cursorX < 224) ui.cursorX = 224;
-					if (ui.cursorX > 479) ui.cursorX = 479;
-					if (ui.cursorY < 80) ui.cursorY = 80;
-					if (ui.cursorY > 271) ui.cursorY = 271;
-				}
-				nds.touchX = (uint16_t)(ui.cursorX - originX);
-				nds.touchY = (uint16_t)(ui.cursorY - originY);
+			int choice = ui_run_browser(roms, romCount, &cfg);
+			if (choice < 0) {
+				sceKernelExitGame();
+				return 0;
 			}
-			if (nds.touchX > 255) nds.touchX = 255;
-			if (nds.touchY > 191) nds.touchY = 191;
-			nds.touch = (pad.Buttons & PSP_CTRL_CROSS) != 0;
+			chosen = &roms[choice];
+			snprintf(romPath, sizeof(romPath), "%s", chosen->path);
 		}
 
-		nds.start = pad.Buttons & PSP_CTRL_START;
-		nds.a = pad.Buttons & PSP_CTRL_CIRCLE;
-		nds.b = pad.Buttons & PSP_CTRL_CROSS;
-		nds.x = pad.Buttons & PSP_CTRL_TRIANGLE;
-		nds.y = pad.Buttons & PSP_CTRL_SQUARE;
-		nds.l = pad.Buttons & PSP_CTRL_LTRIGGER;
-		nds.r = pad.Buttons & PSP_CTRL_RTRIGGER;
+		uint32_t romSize = 0;
+		if (!rom_pager_probe(romPath, &romSize)) {
+			ui_draw_message("Cannot open ROM", romPath);
+			sceKernelSleepThread();
+		}
 
-		bool skip = false;
-		if (!ui.paused) {
+		RomEntry loading = {};
+		if (chosen)
+			loading = *chosen;
+		else {
+			snprintf(loading.path, sizeof(loading.path), "%s", romPath);
+			snprintf(loading.name, sizeof(loading.name), "%s", romPath);
+			rom_browser_load_meta(&loading);
+		}
+		ui_draw_loading(&loading, "Reading cartridge");
+
+		char saveDir[512];
+		save_dir_for(romPath, saveDir, sizeof(saveDir));
+
+		printf("PSPNDS: init rom=%s size=%u save=%s\n", romPath, romSize, saveDir);
+		ui_draw_loading(&loading, "Starting DS core");
+		if (!pspnds_init(romPath, saveDir)) {
+			ui_draw_message("Init failed", pspnds_last_error());
+			sceKernelSleepThread();
+		}
+
+		if (!gu_display_ready())
+			gu_display_init();
+		fb = gu_display_framebuffer();
+		ui_set_framebuffer(fb);
+
+		pspnds_set_cpu_jit(mips_jit_available());
+
+		UiState ui = {};
+		apply_ui_config(cfg, ui);
+		ui.cursorX = 320;
+		ui.cursorY = 160;
+		ui.freeRam = pspnds_free_ram();
+
+		SceCtrlData pad, prev = {};
+		u32 lastTick = sceKernelGetSystemTimeLow();
+		int fpsFrames = 0;
+		size_t peakUsedHint = 0;
+		int menuHold = 0;
+		bool quitToList = false;
+
+		while (s_running) {
+			sceCtrlReadBufferPositive(&pad, 1);
+			unsigned pressed = pad.Buttons & ~prev.Buttons;
+			prev = pad;
+
+			bool chord = (pad.Buttons & PSP_CTRL_START) && (pad.Buttons & PSP_CTRL_SELECT);
+			if (chord)
+				menuHold++;
+			else
+				menuHold = 0;
+
+			bool openMenu = (pressed & PSP_CTRL_HOME) || (chord && menuHold == 15);
+			if (chord && menuHold == 90) {
+				quitToList = true;
+				break;
+			}
+
+			if (openMenu) {
+				UiPlayState play = {};
+				play.layout = ui.layout;
+				play.cursorX = ui.cursorX;
+				play.cursorY = ui.cursorY;
+				play.frames = ui.frames;
+				play.fps = ui.fps;
+				play.freeRam = ui.freeRam;
+				play.frameskip = s_frameskip;
+				play.adaptive = s_adaptiveSkip ? 1 : 0;
+				play.hud = cfg.hud;
+				int result = ui_run_pause(pspnds_frame(), &play, &cfg, loading.title);
+				ui.layout = (Layout)cfg.layout;
+				s_frameskip = cfg.frameskip;
+				s_adaptiveSkip = cfg.adaptive != 0;
+				pspnds_set_3d_enabled(cfg.enable3d != 0);
+				pspnds_set_audio_mute(cfg.mute != 0);
+				ui_config_save(&cfg);
+				ui_set_framebuffer(fb);
+				if (result == UI_PAUSE_QUIT_LIST) {
+					quitToList = true;
+					break;
+				}
+				if (result == UI_PAUSE_EXIT) {
+					s_running = 0;
+					break;
+				}
+				sceCtrlReadBufferPositive(&prev, 1);
+				continue;
+			}
+
+			PspNdsPad nds = {};
+			bool stylusMode = (pad.Buttons & PSP_CTRL_SELECT) != 0 && !chord;
+			if (!stylusMode) {
+				nds.up = pad.Buttons & PSP_CTRL_UP;
+				nds.down = pad.Buttons & PSP_CTRL_DOWN;
+				nds.left = pad.Buttons & PSP_CTRL_LEFT;
+				nds.right = pad.Buttons & PSP_CTRL_RIGHT;
+				nds.select = (pad.Buttons & PSP_CTRL_SELECT) && !chord;
+			} else {
+				ui.cursorX += ((int)pad.Lx - 128) / 24;
+				ui.cursorY += ((int)pad.Ly - 128) / 24;
+				if (ui.layout == LAYOUT_BOTTOM || ui.layout == LAYOUT_TOP) {
+					if (ui.cursorX < 112) ui.cursorX = 112;
+					if (ui.cursorX > 367) ui.cursorX = 367;
+					if (ui.cursorY < 40) ui.cursorY = 40;
+					if (ui.cursorY > 231) ui.cursorY = 231;
+					nds.touchX = (uint16_t)(ui.cursorX - 112);
+					nds.touchY = (uint16_t)(ui.cursorY - 40);
+				} else {
+					int originX = (ui.layout == LAYOUT_SWAPPED) ? 0 : 224;
+					int originY = (ui.layout == LAYOUT_SWAPPED) ? 0 : 80;
+					if (ui.layout == LAYOUT_SWAPPED) {
+						if (ui.cursorX < 0) ui.cursorX = 0;
+						if (ui.cursorX > 255) ui.cursorX = 255;
+						if (ui.cursorY < 0) ui.cursorY = 0;
+						if (ui.cursorY > 191) ui.cursorY = 191;
+					} else {
+						if (ui.cursorX < 224) ui.cursorX = 224;
+						if (ui.cursorX > 479) ui.cursorX = 479;
+						if (ui.cursorY < 80) ui.cursorY = 80;
+						if (ui.cursorY > 271) ui.cursorY = 271;
+					}
+					nds.touchX = (uint16_t)(ui.cursorX - originX);
+					nds.touchY = (uint16_t)(ui.cursorY - originY);
+				}
+				if (nds.touchX > 255) nds.touchX = 255;
+				if (nds.touchY > 191) nds.touchY = 191;
+				nds.touch = (pad.Buttons & PSP_CTRL_CROSS) != 0;
+			}
+
+			nds.start = (pad.Buttons & PSP_CTRL_START) && !chord;
+			nds.a = pad.Buttons & PSP_CTRL_CIRCLE;
+			nds.b = pad.Buttons & PSP_CTRL_CROSS;
+			nds.x = pad.Buttons & PSP_CTRL_TRIANGLE;
+			nds.y = pad.Buttons & PSP_CTRL_SQUARE;
+			nds.l = pad.Buttons & PSP_CTRL_LTRIGGER;
+			nds.r = pad.Buttons & PSP_CTRL_RTRIGGER;
+
 			if (ui.frames == 0)
 				printf("PSPNDS: first frame\n");
-			skip = ui.frames >= 30 && s_frameskip > 0 && (ui.frames % (s_frameskip + 1)) != 0;
+			bool skip = ui.frames >= 30 && s_frameskip > 0 && (ui.frames % (s_frameskip + 1)) != 0;
 			pspnds_set_frameskip(skip);
 			pspnds_run_frame(nds);
-		}
 
-		if (!skip || ui.paused) {
-			u32 presentStart = sceKernelGetSystemTimeLow();
-			present(pspnds_frame(), ui, fb);
-			s_presentUs += sceKernelGetSystemTimeLow() - presentStart;
-		}
-
-		ui.frames++;
-		fpsFrames++;
-		u32 now = sceKernelGetSystemTimeLow();
-		if (now - lastTick >= 1000000) {
-			ui.fps = fpsFrames;
-			fpsFrames = 0;
-			lastTick = now;
-			ui.freeRam = pspnds_free_ram();
-			if (s_adaptiveSkip && !ui.paused && ui.frames >= 30) {
-				if (ui.fps < 25 && s_frameskip < 3)
-					s_frameskip++;
-				else if (ui.fps > 45 && s_frameskip > 1)
-					s_frameskip--;
+			if (!skip) {
+				u32 presentStart = sceKernelGetSystemTimeLow();
+				present(pspnds_frame(), ui, fb);
+				s_presentUs += sceKernelGetSystemTimeLow() - presentStart;
 			}
-			unsigned cpuUs = 0, spuUs = 0, gpu2dUs = 0, gpu3dUs = 0, jitCompiled = 0, jitInterpreted = 0, profFrames = 0;
-			pspnds_profile_snapshot_ex(&cpuUs, &spuUs, &gpu2dUs, &gpu3dUs, &jitCompiled, &jitInterpreted, &profFrames);
-			FILE *prof = fopen("pspnds-profile.txt", "w");
-			if (prof) {
-				fprintf(prof, "rom=%s fps=%d skip=%d adaptive=%d frames=%u cpu_us=%u gpu2d_us=%u gpu3d_us=%u spu_us=%u present_us=%u jit_compiled=%u jit_interpreted=%u 3d=%d bios=%s free=%u\n",
-					romPath, ui.fps, s_frameskip, s_adaptiveSkip ? 1 : 0, profFrames,
-					cpuUs, gpu2dUs, gpu3dUs, spuUs, s_presentUs, jitCompiled, jitInterpreted,
-					pspnds_3d_enabled() ? 1 : 0,
-					pspnds_bios_mode_name(), (unsigned)pspnds_free_ram());
-				fclose(prof);
+
+			ui.frames++;
+			fpsFrames++;
+			u32 now = sceKernelGetSystemTimeLow();
+			if (now - lastTick >= 1000000) {
+				ui.fps = fpsFrames;
+				fpsFrames = 0;
+				lastTick = now;
+				ui.freeRam = pspnds_free_ram();
+				if (s_adaptiveSkip && ui.frames >= 30) {
+					if (ui.fps < 25 && s_frameskip < 3)
+						s_frameskip++;
+					else if (ui.fps > 45 && s_frameskip > 1)
+						s_frameskip--;
+				}
+				unsigned cpuUs = 0, spuUs = 0, gpu2dUs = 0, gpu3dUs = 0, jitCompiled = 0, jitInterpreted = 0, profFrames = 0;
+				pspnds_profile_snapshot_ex(&cpuUs, &spuUs, &gpu2dUs, &gpu3dUs, &jitCompiled, &jitInterpreted, &profFrames);
+				FILE *prof = fopen("pspnds-profile.txt", "w");
+				if (prof) {
+					fprintf(prof, "rom=%s fps=%d skip=%d adaptive=%d frames=%u cpu_us=%u gpu2d_us=%u gpu3d_us=%u spu_us=%u present_us=%u jit_compiled=%u jit_interpreted=%u 3d=%d bios=%s free=%u\n",
+						romPath, ui.fps, s_frameskip, s_adaptiveSkip ? 1 : 0, profFrames,
+						cpuUs, gpu2dUs, gpu3dUs, spuUs, s_presentUs, jitCompiled, jitInterpreted,
+						pspnds_3d_enabled() ? 1 : 0,
+						pspnds_bios_mode_name(), (unsigned)pspnds_free_ram());
+					fclose(prof);
+				}
+				s_presentUs = 0;
 			}
-			s_presentUs = 0;
+
+			size_t freeRam = ui.freeRam;
+			if (peakUsedHint == 0 || freeRam < peakUsedHint)
+				peakUsedHint = freeRam;
+
+			if (!ui.dumped && ui.frames >= 30) {
+				pspnds_dump_frames("frame_top.ppm", "frame_bot.ppm");
+				FILE *log = fopen("pspnds-baseline.txt", "w");
+				if (log) {
+					fprintf(log, "rom=%s size=%u frames=%d fps=%d free=%u minfree=%u cache=%u hits=%u misses=%u cpu=%s jit=%s audio=%s arm9=%08x arm7=%08x\n",
+						romPath, romSize, ui.frames, ui.fps,
+						(unsigned)pspnds_probe_free_ram(), (unsigned)peakUsedHint,
+						(unsigned)rom_pager_cached_bytes(),
+						rom_pager_hits(), rom_pager_misses(),
+						pspnds_cpu_mode_name(), mips_jit_status(),
+						pspnds_audio_muted() ? "muted" : pspnds_audio_backend_name(),
+						pspnds_arm9_pc(), pspnds_arm7_pc());
+					fclose(log);
+				}
+				ui.dumped = true;
+			}
+
+			if (ui.frames == 90) {
+				op_hist_dump("pspnds-hist.txt");
+				FILE *log = fopen("pspnds-perf.txt", "w");
+				if (log) {
+					fprintf(log, "rom=%s frames=%d fps=%d skip=%d adaptive=%d audio=%s cpu=%s 3d=%d bios=%s free=%u cache=%u\n",
+						romPath, ui.frames, ui.fps, s_frameskip, s_adaptiveSkip ? 1 : 0,
+						pspnds_audio_muted() ? "muted" : pspnds_audio_backend_name(),
+						pspnds_cpu_mode_name(), pspnds_3d_enabled() ? 1 : 0,
+						pspnds_bios_mode_name(), (unsigned)pspnds_probe_free_ram(),
+						(unsigned)rom_pager_cached_bytes());
+					fclose(log);
+				}
+			}
 		}
 
-		size_t freeRam = ui.freeRam;
-		if (peakUsedHint == 0 || freeRam < peakUsedHint)
-			peakUsedHint = freeRam;
-
-		if (!ui.dumped && ui.frames >= 30) {
-			pspnds_dump_frames("frame_top.ppm", "frame_bot.ppm");
-			FILE *log = fopen("pspnds-baseline.txt", "w");
-			if (log) {
-				fprintf(log, "rom=%s size=%u frames=%d fps=%d free=%u minfree=%u cache=%u hits=%u misses=%u cpu=%s jit=%s audio=%s arm9=%08x arm7=%08x\n",
-					romPath, romSize, ui.frames, ui.fps,
-					(unsigned)pspnds_probe_free_ram(), (unsigned)peakUsedHint,
-					(unsigned)rom_pager_cached_bytes(),
-					rom_pager_hits(), rom_pager_misses(),
-					pspnds_cpu_mode_name(), mips_jit_status(),
-					pspnds_audio_muted() ? "muted" : pspnds_audio_backend_name(),
-					pspnds_arm9_pc(), pspnds_arm7_pc());
-				fclose(log);
-			}
-			ui.dumped = true;
-		}
-
-		if (ui.frames == 90) {
-			FILE *log = fopen("pspnds-perf.txt", "w");
-			if (log) {
-				fprintf(log, "rom=%s frames=%d fps=%d skip=%d adaptive=%d audio=%s cpu=%s 3d=%d bios=%s free=%u cache=%u\n",
-					romPath, ui.frames, ui.fps, s_frameskip, s_adaptiveSkip ? 1 : 0,
-					pspnds_audio_muted() ? "muted" : pspnds_audio_backend_name(),
-					pspnds_cpu_mode_name(), pspnds_3d_enabled() ? 1 : 0,
-					pspnds_bios_mode_name(), (unsigned)pspnds_probe_free_ram(),
-					(unsigned)rom_pager_cached_bytes());
-				fclose(log);
+		pspnds_shutdown();
+		rom_browser_refresh_save(&loading);
+		if (chosen) {
+			for (int i = 0; i < romCount; i++) {
+				if (!strcmp(roms[i].path, chosen->path))
+					rom_browser_refresh_save(&roms[i]);
 			}
 		}
+		fb = (uint16_t *)(0x44000000);
+		ui_set_framebuffer(fb);
+		if (oneShot || !quitToList)
+			break;
+		romCount = scan_roms(roms, MAX_ROMS);
 	}
 
-	pspnds_shutdown();
+	me_worker_shutdown();
 	mips_jit_shutdown();
-	gu_display_shutdown();
+	if (gu_display_ready())
+		gu_display_shutdown();
 	sceKernelExitGame();
 	return 0;
 }

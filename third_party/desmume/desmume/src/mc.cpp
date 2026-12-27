@@ -33,6 +33,9 @@
 #include "utils/advanscene.h"
 #include "utils/xstring.h"
 #include "emufile.h"
+#ifdef PSP
+#include "hw_mark.h"
+#endif
 
 //#define _DONT_SAVE_BACKUP
 //#define _MCLOG
@@ -219,6 +222,9 @@ bool BackupDevice::load_state(EMUFILE &is)
 
 BackupDevice::BackupDevice()
 {
+#ifdef PSP
+	pspnds_hw_mark("backup-begin");
+#endif
 	_fpMC = NULL;
 	_fsize = 0;
 	_addr_size = 0;
@@ -411,6 +417,9 @@ BackupDevice::BackupDevice()
 
 	_state = (_fsize > 0) ? RUNNING : DETECTING;
 	reset();
+#ifdef PSP
+	pspnds_hw_mark("backup-end");
+#endif
 }
 
 BackupDevice::~BackupDevice()

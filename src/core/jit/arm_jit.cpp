@@ -19,6 +19,7 @@
 #include "types.h"
 
 #include <unistd.h>
+#include <stdio.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <vector>
@@ -26,6 +27,7 @@
 
 #include "MMU.h"
 #include "MMU_timing.h"
+#include "armcpu.h"
 #include "utils/bits.h"
 
 #include "bios.h"
@@ -41,9 +43,14 @@
 #include "Disassembler.h"
 
 #include <psputils.h>
+#include <pspkernel.h>
+#include "psp_offload.h"
+#include "op_hist.h"
+#include "hw_mark.h"
 
 u32 saveBlockSizeJIT = 0;
 u32 arm_jit_last_cycles = 0;
+extern u32 arm_jit_slice_total;
 uint32_t interpreted_cycles = 0;
 uint32_t base_adr = 0;
 uint32_t jit_compiled_ops = 0;
@@ -152,8 +159,10 @@ static void init_jit_mem()
       return;
    inited = true;
    for(int proc=0; proc<2; proc++)
-      for(int i=0; i<0x4000; i++)
-         JIT.JIT_MEM[proc][i] = JIT_MEM[proc][i>>9] + (((i<<14) & JIT_MASK[proc][i>>9]) >> 1);
+      for(int i=0; i<0x4000; i++) {
+         uintptr_t *base = JIT_MEM[proc][i>>9];
+         JIT.JIT_MEM[proc][i] = base ? base + (((i<<14) & JIT_MASK[proc][i>>9]) >> 1) : 0;
+      }
    
    currentBlock.init(); 
 } 
@@ -213,6 +222,22 @@ typedef INSTR_R (*DynaCompiler)(uint32_t pc, uint32_t opcode);
 
 #define ARM_OP_IMM(name, PREOP) ARM_OP_IMM_(name, PREOP, REG_POS(i,12))
 #define ARM_OP_REG(name, PREOP) ARM_OP_REG_(name, PREOP, REG_POS(i,12))
+
+#define ARM_OP_REG_S(name, PREOP) \
+   static INSTR_R ARM_OP_##name##_##PREOP (uint32_t pc, const u32 i)\
+   {\
+      if (REG_POS(i, 12) == 15) return INTERPRET; \
+      currentBlock.addOP(OP_##name, pc, REG_POS(i,12), REG_POS(i,16), (REG_POS(i,8) << 8 | REG_POS(i, 0)), 0, PRE_OP_##PREOP, instr_is_conditional(i) ? CONDITION(i) : -1);\
+      return DYNAREC; \
+   }
+
+#define ARM_OP_IMM_S(name, PREOP) \
+   static INSTR_R ARM_OP_##name##_##PREOP (uint32_t pc, const u32 i)\
+   {\
+      if (REG_POS(i, 12) == 15) return INTERPRET; \
+      currentBlock.addOP(OP_##name, pc, REG_POS(i,12), REG_POS(i,16), REG_POS(i, 0), ((i>>7)&0x1F), PRE_OP_##PREOP, instr_is_conditional(i) ? CONDITION(i) : -1);\
+      return DYNAREC; \
+   }
 
 #define ARM_OP_UNDEF(T) \
    static const DynaCompiler ARM_OP_##T##_LSL_IMM = 0; \
@@ -465,11 +490,17 @@ static INSTR_R ARM_OP_TST_IMM_VAL(uint32_t pc, const u32 i)
    return DYNAREC; 
 }*/
 
-disable_op(AND_S, LSL_IMM)
-ARM_OP_REG(AND_S, LSL_REG)
-ARM_OP_IMM(AND_S, LSR_IMM)
-ARM_OP_REG(AND_S, LSR_REG)
-ARM_OP_IMM(AND_S, ASR_IMM)
+static INSTR_R ARM_OP_AND_S_LSL_IMM(uint32_t pc, const u32 i)
+{
+   if (REG_POS(i, 12) == 15)
+      return INTERPRET;
+   currentBlock.addOP(OP_AND_S, pc, REG_POS(i, 12), REG_POS(i,16), REG_POS(i, 0), ((i>>7)&0x1F), PRE_OP_LSL_IMM, instr_is_conditional(i) ? CONDITION(i) : -1);
+   return DYNAREC;
+}
+ARM_OP_REG_S(AND_S, LSL_REG)
+ARM_OP_IMM_S(AND_S, LSR_IMM)
+ARM_OP_REG_S(AND_S, LSR_REG)
+ARM_OP_IMM_S(AND_S, ASR_IMM)
 static INSTR_R ARM_OP_AND_S_ASR_REG(uint32_t pc, const u32 i) { return INTERPRET; }
 static INSTR_R ARM_OP_AND_S_ROR_IMM(uint32_t pc, const u32 i) { return INTERPRET; }
 static INSTR_R ARM_OP_AND_S_ROR_REG(uint32_t pc, const u32 i) { return INTERPRET; }
@@ -481,11 +512,17 @@ static INSTR_R ARM_OP_AND_S_IMM_VAL(uint32_t pc, const u32 i)
    return DYNAREC; 
 }
 
-disable_op(ORR_S, LSL_IMM)
-ARM_OP_REG(ORR_S, LSL_REG)
-ARM_OP_IMM(ORR_S, LSR_IMM)
-ARM_OP_REG(ORR_S, LSR_REG)
-ARM_OP_IMM(ORR_S, ASR_IMM)
+static INSTR_R ARM_OP_ORR_S_LSL_IMM(uint32_t pc, const u32 i)
+{
+   if (REG_POS(i, 12) == 15)
+      return INTERPRET;
+   currentBlock.addOP(OP_ORR_S, pc, REG_POS(i, 12), REG_POS(i,16), REG_POS(i, 0), ((i>>7)&0x1F), PRE_OP_LSL_IMM, instr_is_conditional(i) ? CONDITION(i) : -1);
+   return DYNAREC;
+}
+ARM_OP_REG_S(ORR_S, LSL_REG)
+ARM_OP_IMM_S(ORR_S, LSR_IMM)
+ARM_OP_REG_S(ORR_S, LSR_REG)
+ARM_OP_IMM_S(ORR_S, ASR_IMM)
 static INSTR_R ARM_OP_ORR_S_ASR_REG(uint32_t pc, const u32 i) { return INTERPRET; }
 static INSTR_R ARM_OP_ORR_S_ROR_IMM(uint32_t pc, const u32 i) { return INTERPRET; }
 static INSTR_R ARM_OP_ORR_S_ROR_REG(uint32_t pc, const u32 i) { return INTERPRET; }
@@ -498,11 +535,17 @@ static INSTR_R ARM_OP_ORR_S_IMM_VAL(uint32_t pc, const u32 i)
 }
 
 
-disable_op(EOR_S, LSL_IMM)
-ARM_OP_REG(EOR_S, LSL_REG)
-ARM_OP_IMM(EOR_S, LSR_IMM)
-ARM_OP_REG(EOR_S, LSR_REG)
-ARM_OP_IMM(EOR_S, ASR_IMM)
+static INSTR_R ARM_OP_EOR_S_LSL_IMM(uint32_t pc, const u32 i)
+{
+   if (REG_POS(i, 12) == 15)
+      return INTERPRET;
+   currentBlock.addOP(OP_EOR_S, pc, REG_POS(i, 12), REG_POS(i,16), REG_POS(i, 0), ((i>>7)&0x1F), PRE_OP_LSL_IMM, instr_is_conditional(i) ? CONDITION(i) : -1);
+   return DYNAREC;
+}
+ARM_OP_REG_S(EOR_S, LSL_REG)
+ARM_OP_IMM_S(EOR_S, LSR_IMM)
+ARM_OP_REG_S(EOR_S, LSR_REG)
+ARM_OP_IMM_S(EOR_S, ASR_IMM)
 static INSTR_R ARM_OP_EOR_S_ASR_REG(uint32_t pc, const u32 i) { return INTERPRET; }
 static INSTR_R ARM_OP_EOR_S_ROR_IMM(uint32_t pc, const u32 i) { return INTERPRET; }
 static INSTR_R ARM_OP_EOR_S_ROR_REG(uint32_t pc, const u32 i) { return INTERPRET; }
@@ -514,11 +557,17 @@ static INSTR_R ARM_OP_EOR_S_IMM_VAL(uint32_t pc, const u32 i)
    return DYNAREC;
 }
 
-disable_op(MOV_S, LSL_IMM)
-ARM_OP_REG(MOV_S, LSL_REG)
-ARM_OP_IMM(MOV_S, LSR_IMM)
-ARM_OP_REG(MOV_S, LSR_REG)
-ARM_OP_IMM(MOV_S, ASR_IMM)
+static INSTR_R ARM_OP_MOV_S_LSL_IMM(uint32_t pc, const u32 i)
+{
+   if (REG_POS(i, 12) == 15)
+      return INTERPRET;
+   currentBlock.addOP(OP_MOV_S, pc, REG_POS(i, 12), -1, REG_POS(i, 0), ((i>>7)&0x1F), PRE_OP_LSL_IMM, instr_is_conditional(i) ? CONDITION(i) : -1);
+   return DYNAREC;
+}
+ARM_OP_REG_S(MOV_S, LSL_REG)
+ARM_OP_IMM_S(MOV_S, LSR_IMM)
+ARM_OP_REG_S(MOV_S, LSR_REG)
+ARM_OP_IMM_S(MOV_S, ASR_IMM)
 static INSTR_R ARM_OP_MOV_S_ASR_REG(uint32_t pc, const u32 i) { return INTERPRET; }
 static INSTR_R ARM_OP_MOV_S_ROR_IMM(uint32_t pc, const u32 i) { return INTERPRET; }
 static INSTR_R ARM_OP_MOV_S_ROR_REG(uint32_t pc, const u32 i) { return INTERPRET; }
@@ -530,11 +579,11 @@ static INSTR_R ARM_OP_MOV_S_IMM_VAL(uint32_t pc, const u32 i)
    return DYNAREC; 
 }
 
-ARM_OP_IMM(MVN_S, LSL_IMM)
-ARM_OP_REG(MVN_S, LSL_REG)
-ARM_OP_IMM(MVN_S, LSR_IMM)
-ARM_OP_REG(MVN_S, LSR_REG)
-ARM_OP_IMM(MVN_S, ASR_IMM)
+ARM_OP_IMM_S(MVN_S, LSL_IMM)
+ARM_OP_REG_S(MVN_S, LSL_REG)
+ARM_OP_IMM_S(MVN_S, LSR_IMM)
+ARM_OP_REG_S(MVN_S, LSR_REG)
+ARM_OP_IMM_S(MVN_S, ASR_IMM)
 static INSTR_R ARM_OP_MVN_S_ASR_REG(uint32_t pc, const u32 i) { return INTERPRET; }
 static INSTR_R ARM_OP_MVN_S_ROR_IMM(uint32_t pc, const u32 i) { return INTERPRET; }
 static INSTR_R ARM_OP_MVN_S_ROR_REG(uint32_t pc, const u32 i) { return INTERPRET; }
@@ -557,26 +606,28 @@ static INSTR_R ARM_OP_MVN_S_IMM_VAL(uint32_t pc, const u32 i)
    ARM_OP_UNDEF(TST );
 #endif
 
-/*
-ARM_OP_IMM(SUB_S, LSL_IMM)
-ARM_OP_REG(SUB_S, LSL_REG)
-ARM_OP_IMM(SUB_S, LSR_IMM)
-ARM_OP_REG(SUB_S, LSR_REG)
-ARM_OP_IMM(SUB_S, ASR_IMM)
-static OP_RESULT ARM_OP_SUB_S_ASR_REG(uint32_t pc, const u32 i) { return INTERPRET; }
-static OP_RESULT ARM_OP_SUB_S_ROR_IMM(uint32_t pc, const u32 i) { return INTERPRET; }
-static OP_RESULT ARM_OP_SUB_S_ROR_REG(uint32_t pc, const u32 i) { return INTERPRET; }
-static OP_RESULT ARM_OP_SUB_S_IMM_VAL(uint32_t pc, const u32 i) 
-{ 
-   currentBlock.addOP(OP_SUB_S, pc, REG_POS(i, 12), REG_POS(i,16), -1, ROR((i&0xFF), (i>>7)&0x1E), PRE_OP_IMM, instr_is_conditional(i) ? CONDITION(i) : -1,EXTFL_NONE);
-   return DYNAREC; 
-}*/
- 
-//ARM_OP_UNDEF(AND_S);
-//ARM_OP_UNDEF(EOR_S);
-ARM_OP_UNDEF(SUB_S);
+static INSTR_R arm_op_s_shift(uint32_t pc, const u32 i, op opcode, int rd, int rs1, int rs2, int imm, opType preop)
+{
+   if (rd == 15)
+      return INTERPRET;
+   currentBlock.addOP(opcode, pc, rd, rs1, rs2, imm, preop, instr_is_conditional(i) ? CONDITION(i) : -1);
+   return DYNAREC;
+}
+
+#define ARM_OP_S_FORMS(name, opcode) \
+static INSTR_R ARM_OP_##name##_LSL_IMM(uint32_t pc, const u32 i) { return arm_op_s_shift(pc, i, opcode, REG_POS(i,12), REG_POS(i,16), REG_POS(i,0), ((i>>7)&0x1F), PRE_OP_LSL_IMM); } \
+static INSTR_R ARM_OP_##name##_LSL_REG(uint32_t pc, const u32 i) { return arm_op_s_shift(pc, i, opcode, REG_POS(i,12), REG_POS(i,16), (REG_POS(i,8) << 8 | REG_POS(i,0)), 0, PRE_OP_LSL_REG); } \
+static INSTR_R ARM_OP_##name##_LSR_IMM(uint32_t pc, const u32 i) { return arm_op_s_shift(pc, i, opcode, REG_POS(i,12), REG_POS(i,16), REG_POS(i,0), ((i>>7)&0x1F), PRE_OP_LSR_IMM); } \
+static INSTR_R ARM_OP_##name##_LSR_REG(uint32_t pc, const u32 i) { return arm_op_s_shift(pc, i, opcode, REG_POS(i,12), REG_POS(i,16), (REG_POS(i,8) << 8 | REG_POS(i,0)), 0, PRE_OP_LSR_REG); } \
+static INSTR_R ARM_OP_##name##_ASR_IMM(uint32_t pc, const u32 i) { return arm_op_s_shift(pc, i, opcode, REG_POS(i,12), REG_POS(i,16), REG_POS(i,0), ((i>>7)&0x1F), PRE_OP_ASR_IMM); } \
+static INSTR_R ARM_OP_##name##_ASR_REG(uint32_t pc, const u32 i) { return INTERPRET; } \
+static INSTR_R ARM_OP_##name##_ROR_IMM(uint32_t pc, const u32 i) { return INTERPRET; } \
+static INSTR_R ARM_OP_##name##_ROR_REG(uint32_t pc, const u32 i) { return INTERPRET; } \
+static INSTR_R ARM_OP_##name##_IMM_VAL(uint32_t pc, const u32 i) { return arm_op_s_shift(pc, i, opcode, REG_POS(i,12), REG_POS(i,16), -1, ROR((i&0xFF), (i>>7)&0x1E), PRE_OP_IMM); }
+
+ARM_OP_S_FORMS(SUB_S, OP_SUB_S)
+ARM_OP_S_FORMS(ADD_S, OP_ADD_S)
 ARM_OP_UNDEF(RSB_S);
-ARM_OP_UNDEF(ADD_S);
 ARM_OP_UNDEF(ADC_S);
 ARM_OP_UNDEF(SBC_S);
 ARM_OP_UNDEF(RSC_S);
@@ -685,13 +736,12 @@ static INSTR_R arm_mem_reg_lsl0(uint32_t pc, const u32 i, op opcode, bool load, 
 {
    if (REG_POS(i,12) == 15)
       return INTERPRET;
-   if (((i >> 7) & 0x1F) != 0)
-      return INTERPRET;
+   u32 shift = (i >> 7) & 0x1F;
    opType off = minus ? PRE_OP_REG_OFF_M : PRE_OP_REG_OFF;
    if (load)
-      currentBlock.addOP(opcode, pc, REG_POS(i,12), REG_POS(i,16), REG_POS(i,0), 0, off, instr_is_conditional(i) ? CONDITION(i) : -1, EXTFL_NONE);
+      currentBlock.addOP(opcode, pc, REG_POS(i,12), REG_POS(i,16), REG_POS(i,0), shift, off, instr_is_conditional(i) ? CONDITION(i) : -1, EXTFL_NONE);
    else
-      currentBlock.addOP(opcode, pc, REG_POS(i,16), REG_POS(i,12), REG_POS(i,0), 0, off, instr_is_conditional(i) ? CONDITION(i) : -1, EXTFL_NONE);
+      currentBlock.addOP(opcode, pc, REG_POS(i,16), REG_POS(i,12), REG_POS(i,0), shift, off, instr_is_conditional(i) ? CONDITION(i) : -1, EXTFL_NONE);
    return DYNAREC;
 }
 
@@ -911,6 +961,8 @@ ARM_MEM_HALF_OP_DEF(LDRSH);
 
 static INSTR_R ARM_OP_STRH_P_IMM_OFF(uint32_t pc, const u32 i)
 {
+   if (REG_POS(i,12) == 15)
+      return INTERPRET;
    u32 addr = _ARMPROC.R[REG_POS(i,16)];
 
    currentBlock.addOP(OP_STRH, pc, REG_POS(i, 16), REG_POS(i,12), -1, ((i>>4)&0xF0)+(i&0xF), PRE_OP_IMM, instr_is_conditional(i) ? CONDITION(i) : -1,  isMainMemory(addr) ? EXTFL_DIRECTMEMACCESS : EXTFL_NONE);
@@ -918,6 +970,8 @@ static INSTR_R ARM_OP_STRH_P_IMM_OFF(uint32_t pc, const u32 i)
 }
 static INSTR_R ARM_OP_STRH_M_IMM_OFF(uint32_t pc, const u32 i)
 {
+   if (REG_POS(i,12) == 15)
+      return INTERPRET;
    u32 addr = _ARMPROC.R[REG_POS(i,16)];
 
    currentBlock.addOP(OP_STRH, pc, REG_POS(i, 16), REG_POS(i,12), -1, -(((i>>4)&0xF0)+(i&0xF)), PRE_OP_IMM, instr_is_conditional(i) ? CONDITION(i) : -1,  isMainMemory(addr) ? EXTFL_DIRECTMEMACCESS : EXTFL_NONE);
@@ -942,7 +996,7 @@ static INSTR_R ARM_OP_STRH_M_REG_OFF(uint32_t pc, const u32 i)
 
 static INSTR_R ARM_OP_STRH_PRE_INDE_P_IMM_OFF(uint32_t pc, const u32 i)
 {
-   if (REG_POS(i,12) == 15)
+   if (REG_POS(i,12) == 15 || REG_POS(i,16) == 15)
       return INTERPRET;
    currentBlock.addOP(OP_STRH, pc, REG_POS(i, 16), REG_POS(i,12), -1, ((i>>4)&0xF0)+(i&0xF), PRE_OP_PRE_P, instr_is_conditional(i) ? CONDITION(i) : -1,EXTFL_NONE);
    return DYNAREC;
@@ -950,7 +1004,7 @@ static INSTR_R ARM_OP_STRH_PRE_INDE_P_IMM_OFF(uint32_t pc, const u32 i)
 
 static INSTR_R ARM_OP_STRH_PRE_INDE_M_IMM_OFF(uint32_t pc, const u32 i)
 {
-   if (REG_POS(i,12) == 15)
+   if (REG_POS(i,12) == 15 || REG_POS(i,16) == 15)
       return INTERPRET;
    currentBlock.addOP(OP_STRH, pc, REG_POS(i, 16), REG_POS(i,12), -1, ((i>>4)&0xF0)+(i&0xF), PRE_OP_PRE_M, instr_is_conditional(i) ? CONDITION(i) : -1,EXTFL_NONE);
    return DYNAREC;
@@ -968,7 +1022,7 @@ static INSTR_R ARM_OP_STRH_PRE_INDE_M_REG_OFF(uint32_t pc, const u32 i)
 
 static INSTR_R ARM_OP_STRH_POS_INDE_P_IMM_OFF(uint32_t pc, const u32 i)
 {
-   if (REG_POS(i,12) == 15)
+   if (REG_POS(i,12) == 15 || REG_POS(i,16) == 15)
       return INTERPRET;
    currentBlock.addOP(OP_STRH, pc, REG_POS(i, 16), REG_POS(i,12), -1, ((i>>4)&0xF0)+(i&0xF), PRE_OP_POST_P, instr_is_conditional(i) ? CONDITION(i) : -1,EXTFL_NONE);
    return DYNAREC;
@@ -976,7 +1030,7 @@ static INSTR_R ARM_OP_STRH_POS_INDE_P_IMM_OFF(uint32_t pc, const u32 i)
 
 static INSTR_R ARM_OP_STRH_POS_INDE_M_IMM_OFF(uint32_t pc, const u32 i)
 {
-   if (REG_POS(i,12) == 15)
+   if (REG_POS(i,12) == 15 || REG_POS(i,16) == 15)
       return INTERPRET;
    currentBlock.addOP(OP_STRH, pc, REG_POS(i, 16), REG_POS(i,12), -1, ((i>>4)&0xF0)+(i&0xF), PRE_OP_POST_M, instr_is_conditional(i) ? CONDITION(i) : -1,EXTFL_NONE);
    return DYNAREC;
@@ -996,12 +1050,16 @@ static INSTR_R ARM_OP_STRH_POS_INDE_M_REG_OFF(uint32_t pc, const u32 i)
 //LDRH
 static INSTR_R ARM_OP_LDRH_P_IMM_OFF(uint32_t pc, const u32 i)
 {
+   if (REG_POS(i,12) == 15)
+      return INTERPRET;
    u32 addr = _ARMPROC.R[REG_POS(i, 16)] + (((i>>4)&0xF0)+(i&0xF));
    currentBlock.addOP(OP_LDRH, pc, REG_POS(i,12), REG_POS(i, 16), -1, ((i>>4)&0xF0)+(i&0xF), PRE_OP_IMM, instr_is_conditional(i) ? CONDITION(i) : -1, isMainMemory(addr) ? EXTFL_DIRECTMEMACCESS : EXTFL_NONE);
    return DYNAREC; 
 }
 static INSTR_R ARM_OP_LDRH_M_IMM_OFF(uint32_t pc, const u32 i)
 {
+   if (REG_POS(i,12) == 15)
+      return INTERPRET;
    u32 addr = _ARMPROC.R[REG_POS(i, 16)] - (((i>>4)&0xF0)+(i&0xF));
 
    currentBlock.addOP(OP_LDRH, pc, REG_POS(i,12), REG_POS(i, 16), -1, -(((i>>4)&0xF0)+(i&0xF)), PRE_OP_IMM, instr_is_conditional(i) ? CONDITION(i) : -1, isMainMemory(addr) ? EXTFL_DIRECTMEMACCESS : EXTFL_NONE);
@@ -1026,7 +1084,7 @@ static INSTR_R ARM_OP_LDRH_M_REG_OFF(uint32_t pc, const u32 i)
 
 static INSTR_R ARM_OP_LDRH_PRE_INDE_P_IMM_OFF(uint32_t pc, const u32 i)
 {
-   if (REG_POS(i,12) == 15 || REG_POS(i,12) == REG_POS(i,16))
+   if (REG_POS(i,12) == 15 || REG_POS(i,16) == 15 || REG_POS(i,12) == REG_POS(i,16))
       return INTERPRET;
    currentBlock.addOP(OP_LDRH, pc, REG_POS(i,12), REG_POS(i, 16), -1, ((i>>4)&0xF0)+(i&0xF), PRE_OP_PRE_P, instr_is_conditional(i) ? CONDITION(i) : -1,EXTFL_NONE);
    return DYNAREC;
@@ -1034,7 +1092,7 @@ static INSTR_R ARM_OP_LDRH_PRE_INDE_P_IMM_OFF(uint32_t pc, const u32 i)
 
 static INSTR_R ARM_OP_LDRH_PRE_INDE_M_IMM_OFF(uint32_t pc, const u32 i)
 {
-   if (REG_POS(i,12) == 15 || REG_POS(i,12) == REG_POS(i,16))
+   if (REG_POS(i,12) == 15 || REG_POS(i,16) == 15 || REG_POS(i,12) == REG_POS(i,16))
       return INTERPRET;
    currentBlock.addOP(OP_LDRH, pc, REG_POS(i,12), REG_POS(i, 16), -1, ((i>>4)&0xF0)+(i&0xF), PRE_OP_PRE_M, instr_is_conditional(i) ? CONDITION(i) : -1,EXTFL_NONE);
    return DYNAREC;
@@ -1052,7 +1110,7 @@ static INSTR_R ARM_OP_LDRH_PRE_INDE_M_REG_OFF(uint32_t pc, const u32 i)
 
 static INSTR_R ARM_OP_LDRH_POS_INDE_P_IMM_OFF(uint32_t pc, const u32 i)
 {
-   if (REG_POS(i,12) == 15 || REG_POS(i,12) == REG_POS(i,16))
+   if (REG_POS(i,12) == 15 || REG_POS(i,16) == 15 || REG_POS(i,12) == REG_POS(i,16))
       return INTERPRET;
    currentBlock.addOP(OP_LDRH, pc, REG_POS(i,12), REG_POS(i, 16), -1, ((i>>4)&0xF0)+(i&0xF), PRE_OP_POST_P, instr_is_conditional(i) ? CONDITION(i) : -1,EXTFL_NONE);
    return DYNAREC;
@@ -1060,7 +1118,7 @@ static INSTR_R ARM_OP_LDRH_POS_INDE_P_IMM_OFF(uint32_t pc, const u32 i)
 
 static INSTR_R ARM_OP_LDRH_POS_INDE_M_IMM_OFF(uint32_t pc, const u32 i)
 {
-   if (REG_POS(i,12) == 15 || REG_POS(i,12) == REG_POS(i,16))
+   if (REG_POS(i,12) == 15 || REG_POS(i,16) == 15 || REG_POS(i,12) == REG_POS(i,16))
       return INTERPRET;
    currentBlock.addOP(OP_LDRH, pc, REG_POS(i,12), REG_POS(i, 16), -1, ((i>>4)&0xF0)+(i&0xF), PRE_OP_POST_M, instr_is_conditional(i) ? CONDITION(i) : -1,EXTFL_NONE);
    return DYNAREC;
@@ -1647,6 +1705,7 @@ static u32 FASTCALL OP_DECODE()
 		ARMPROC.next_instruction = adr + 2;
 		ARMPROC.R[15] = adr + 4;
 		u32 opcode = _MMU_read16<PROCNUM, MMU_AT_CODE>(adr);
+		op_hist_thumb(PROCNUM, opcode);
 		cycles = thumb_instructions_set[PROCNUM][opcode>>6](opcode);
 	}
 	else
@@ -1654,6 +1713,7 @@ static u32 FASTCALL OP_DECODE()
 		ARMPROC.next_instruction = adr + 4;
 		ARMPROC.R[15] = adr + 8;
 		u32 opcode = _MMU_read32<PROCNUM, MMU_AT_CODE>(adr);
+		op_hist_arm(PROCNUM, opcode);
 		if(CONDITION(opcode) == 0xE || TEST_COND(CONDITION(opcode), CODE(opcode), ARMPROC.CPSR))
 			cycles = arm_instructions_set[PROCNUM][INSTRUCTION_INDEX(opcode)](opcode);
 		else
@@ -1726,31 +1786,64 @@ void emit_checkblock_count(){
    printf("block here\n");
 }
 
+static void emit_native_prologue(bool save_s)
+{
+   const u32 save_insns = 3 + (save_s ? 5 : 0);
+   emit_addiu(psp_sp, psp_sp, (u16)-48);
+   emit_sw(psp_ra, psp_sp, 28);
+   emit_sw(psp_k1, psp_sp, 44);
+   const u32 bne_at = emit_getCurrAdr();
+   emit_bne(psp_k1, psp_zero, bne_at + 8 + save_insns * 4);
+   emit_nop();
+   emit_sw(psp_gp, psp_sp, 20);
+   emit_sw(psp_fp, psp_sp, 24);
+   emit_sw(psp_k0, psp_sp, 32);
+   if (save_s) {
+      emit_sw(psp_s0, psp_sp, 0);
+      emit_sw(psp_s1, psp_sp, 4);
+      emit_sw(psp_s2, psp_sp, 8);
+      emit_sw(psp_s3, psp_sp, 12);
+      emit_sw(psp_s4, psp_sp, 16);
+   }
+}
+
+static void emit_native_epilogue(bool save_s)
+{
+   const u32 restore_insns = 3 + (save_s ? 5 : 0);
+   emit_lw(psp_k1, psp_sp, 44);
+   const u32 bne_at = emit_getCurrAdr();
+   emit_bne(psp_k1, psp_zero, bne_at + 8 + restore_insns * 4);
+   emit_nop();
+   emit_lw(psp_gp, psp_sp, 20);
+   emit_lw(psp_fp, psp_sp, 24);
+   emit_lw(psp_k0, psp_sp, 32);
+   if (save_s) {
+      emit_lw(psp_s0, psp_sp, 0);
+      emit_lw(psp_s1, psp_sp, 4);
+      emit_lw(psp_s2, psp_sp, 8);
+      emit_lw(psp_s3, psp_sp, 12);
+      emit_lw(psp_s4, psp_sp, 16);
+   }
+   emit_lw(psp_ra, psp_sp, 28);
+   emit_addiu(psp_sp, psp_sp, 48);
+}
+
 template<int PROCNUM>
 static u32 compile_basicblock()
 {
    uint32_t opcode = 0;
    void* code_ptr = emit_GetPtr();
+   const bool save_s = thumb && (!currentBlock.onlyITP || currentBlock.getNOpcodes() > 1);
 
-   emit_mpush(4,
-				reg_gpr+psp_gp,
-				reg_gpr+psp_k0,
-				reg_gpr+psp_fp,
-				reg_gpr+psp_ra);
-   
-   if (thumb && (!currentBlock.onlyITP || currentBlock.getNOpcodes() > 1)) 
-      emit_mpush(5,
-               reg_gpr+psp_s0,
-               reg_gpr+psp_s1,
-               reg_gpr+psp_s2,
-               reg_gpr+psp_s3, 
-               reg_gpr+psp_s4); 
+   emit_native_prologue(save_s);
 
    //StartCodeDump();
 
    emit_li(psp_k0,((u32)&ARMPROC), 2);
 
-   if (!currentBlock.onlyITP) {
+   if (!currentBlock.onlyITP && currentBlock.getNOpcodes() > 1) {
+      currentBlock.emitBudgetedBlock<PROCNUM>(thumb);
+   } else if (!currentBlock.onlyITP) {
       u32 only_pc = currentBlock.getOP(0).op_pc;
       u32 opcode = thumb ? _MMU_read16<PROCNUM, MMU_AT_CODE>(only_pc) : _MMU_read32<PROCNUM, MMU_AT_CODE>(only_pc);
       if (arm_jit_cycles_need_live(opcode, thumb ? 1 : 0)) {
@@ -1785,6 +1878,9 @@ static u32 compile_basicblock()
       else emit_jal(arm_jit_run_itp_1t);
       emit_nop();
    }
+   else if (currentBlock.getNOpcodes() > 1) {
+      /* budgeted emitter already wrote the instruction bodies */
+   }
    else if (thumb){
       currentBlock.emitThumbBlock<PROCNUM>();
    }else{
@@ -1798,13 +1894,13 @@ static u32 compile_basicblock()
       die("Code dump\n");
    }*/ 
 
-   if (currentBlock.manualPrefetch && !currentBlock.onlyITP) 
+   if (currentBlock.getNOpcodes() <= 1 && currentBlock.manualPrefetch && !currentBlock.onlyITP) 
    {
       emit_lw(psp_at, RCPU, _next_instr);
       emit_sw(psp_at, RCPU, _instr_adr);
    }
 
-   if (!currentBlock.onlyITP) {
+   if (!currentBlock.onlyITP && currentBlock.getNOpcodes() <= 1) {
       emit_li(psp_a0, PROCNUM, 2);
       emit_li(psp_a1, thumb ? 1 : 0, 2);
       emit_jal(arm_jit_postfinish);
@@ -1813,34 +1909,19 @@ static u32 compile_basicblock()
       emit_sw(psp_v0, psp_at, 0);
    }
 
-   if (thumb && (!currentBlock.onlyITP || currentBlock.getNOpcodes() > 1)) 
-      emit_mpop(5,
-               reg_gpr+psp_s0,
-               reg_gpr+psp_s1,
-               reg_gpr+psp_s2,
-               reg_gpr+psp_s3,
-               reg_gpr+psp_s4);
-
-   emit_mpop(4,
-				reg_gpr+psp_gp,
-				reg_gpr+psp_k0,
-				reg_gpr+psp_fp,
-				reg_gpr+psp_ra);
-   
-   if (!currentBlock.onlyITP) {
+   emit_native_epilogue(save_s);
+   if (!currentBlock.onlyITP && currentBlock.getNOpcodes() > 1) {
+      emit_li(psp_at, (u32)&arm_jit_slice_total, 2);
+      emit_lw(psp_v0, psp_at, 0);
+   } else if (!currentBlock.onlyITP) {
       emit_li(psp_at, (u32)&arm_jit_last_cycles, 2);
       emit_lw(psp_v0, psp_at, 0);
    }
-
    emit_jra();
-   if (currentBlock.onlyITP || !currentBlock.onlyITP)
-      emit_nop();
-   else
-      emit_movi(psp_v0, interpreted_cycles);
+   emit_nop();
    
    make_address_range_executable((u32)code_ptr, (u32)emit_GetPtr());
    JIT_COMPILED_FUNC(base_adr, PROCNUM) = (uintptr_t)code_ptr;
-
    return interpreted_cycles;
 }
 
@@ -1865,6 +1946,10 @@ void build_ArmBasicblock(){
       
       uint32_t op = _MMU_read32<PROCNUM, MMU_AT_CODE>(pc&imask);
 
+      if (opnum > 0 && (instr_is_branch(op) || arm_jit_cycles_need_live(op, 0)
+            || !arm_jit_native_supported_arm(op) || arm_instruction_compilers[INSTRUCTION_INDEX(op)] == 0))
+         break;
+
       DynaCompiler fc = arm_instruction_compilers[INSTRUCTION_INDEX(op)];
       INSTR_R res = (fc == 0 || !arm_jit_native_supported_arm(op)) ? INTERPRET : fc(pc, op);
       if (res == INTERPRET)
@@ -1872,7 +1957,8 @@ void build_ArmBasicblock(){
       else
          jit_compiled_ops++;
 
-      has_ended = instr_is_branch(op) || (opnum >= (my_config.DynarecBlockSize - 1));
+      has_ended = instr_is_branch(op) || (opnum >= (my_config.DynarecBlockSize - 1))
+         || res == INTERPRET || arm_jit_cycles_need_live(op, 0);
 
       if (res == INTERPRET) {
          currentBlock.addOP(OP_ITP, pc, -1, op, -1, -1, PRE_OP_NONE, instr_is_conditional(op) ? CONDITION(op) : -1);
@@ -1885,7 +1971,8 @@ void build_ArmBasicblock(){
       if (has_ended && (!instr_does_prefetch(op) || res == INTERPRET)) //prefetch next instruction
          currentBlock.manualPrefetch = true;
 
-      interpreted_cycles += op_decode[PROCNUM][false]();
+      if (opnum == 0)
+         interpreted_cycles += op_decode[PROCNUM][false]();
    }
 
    sceKernelUtilsSha1BlockResult(&ctx, (u8*)digest);
@@ -1913,6 +2000,10 @@ void build_ThumbBasicblock(){
    for (uint32_t i = 0, has_ended = 0; has_ended == 0; i ++, pc += isize){
 
       uint32_t op = _MMU_read16<PROCNUM, MMU_AT_CODE>(pc&imask);
+
+      if (i > 0 && (instr_is_branch(op) || arm_jit_cycles_need_live(op, 1)
+            || !arm_jit_native_supported_thumb(op) || thumb_instruction_compilers[op>>6] == 0))
+         break;
    
       DynaCompiler fc = thumb_instruction_compilers[op>>6];
       INSTR_R res = (fc == 0 || !arm_jit_native_supported_thumb(op)) ? INTERPRET : fc(pc, op);
@@ -1924,17 +2015,38 @@ void build_ThumbBasicblock(){
       if (res == INTERPRET)
          currentBlock.addOP(OP_ITP, pc, -1, op, -1, -1, PRE_OP_NONE, false);
 
-      has_ended = instr_is_branch(op) || (i >= (my_config.DynarecBlockSize - 1));
+      has_ended = instr_is_branch(op) || (i >= (my_config.DynarecBlockSize - 1))
+         || res == INTERPRET || arm_jit_cycles_need_live(op, 1);
       
       if (has_ended && (!instr_does_prefetch(op) || res == INTERPRET)) //prefetch next instruction
          currentBlock.manualPrefetch = true;
 
-      interpreted_cycles += op_decode[PROCNUM][true]();
+      if (i == 0)
+         interpreted_cycles += op_decode[PROCNUM][true]();
    }
+}
+
+static volatile int s_jitCompileLock = 0;
+
+static void jit_compile_lock()
+{
+	while (__sync_lock_test_and_set(&s_jitCompileLock, 1)) {
+#ifdef PSP
+		sceKernelDelayThread(0);
+#endif
+	}
+}
+
+static void jit_compile_unlock()
+{
+	__sync_lock_release(&s_jitCompileLock);
 }
 
 template<int PROCNUM> u32 arm_jit_compile()
 {
+	const bool locked = psp_offload_arm7_parallel();
+	if (locked)
+		jit_compile_lock();
 
    // prevent endless recompilation of self-modifying code, which would be a memleak since we only free code all at once.
 	// also allows us to clear compiled_funcs[] while leaving it sparsely allocated, if the OS does memory overcommit.
@@ -1966,6 +2078,8 @@ template<int PROCNUM> u32 arm_jit_compile()
       ArmJitHotOp hot = arm_jit_hot_op(PROCNUM, thumb ? 1 : 0, opcode);
       if (hot) {
          JIT_COMPILED_FUNC(base_adr, PROCNUM) = (uintptr_t)hot;
+         if (locked)
+            jit_compile_unlock();
          return hot();
       }
    }
@@ -1985,14 +2099,131 @@ template<int PROCNUM> u32 arm_jit_compile()
 
    if (currentBlock.onlyITP && currentBlock.getNOpcodes() == 1) {
       JIT_COMPILED_FUNC(base_adr, PROCNUM) = (uintptr_t)op_decode[PROCNUM][thumb ? 1 : 0];
+      if (locked)
+         jit_compile_unlock();
       return interpreted_cycles;
    }
 
-   return compile_basicblock<PROCNUM>();
+   u32 compiled = compile_basicblock<PROCNUM>();
+   if (locked)
+      jit_compile_unlock();
+   return compiled;
 }
 
 template u32 arm_jit_compile<0>();
 template u32 arm_jit_compile<1>();
+
+extern "C" int pspnds_jit_slice_live(void);
+
+extern "C" uintptr_t arm_jit_lookup(u32 proc)
+{
+	armcpu_t *cpu = proc ? &NDS_ARM7 : &NDS_ARM9;
+	cpu->instruct_adr &= cpu->CPSR.bits.T ? 0xFFFFFFFE : 0xFFFFFFFC;
+	return JIT_COMPILED_FUNC(cpu->instruct_adr, proc);
+}
+
+extern "C" u32 arm_jit_compile_proc(u32 proc)
+{
+	return proc ? arm_jit_compile<1>() : arm_jit_compile<0>();
+}
+
+extern "C" u32 arm_jit_exec_proc(u32 proc)
+{
+	return proc ? armcpu_exec<1, true>() : armcpu_exec<0, true>();
+}
+
+extern "C" s32 arm_jit_catchup_step(u32 proc, s32 self, s32 other, const u64 *timer_base)
+{
+	if (proc == 0)
+	{
+		self += (s32)armcpu_exec<0, true>();
+		nds_timer = *timer_base + (self < other ? self : other);
+	}
+	else
+	{
+		self += (s32)(armcpu_exec<1, true>() << 1);
+		nds_timer = *timer_base + (other < self ? other : self);
+	}
+	return self;
+}
+
+extern "C" int arm_jit_is_native(uintptr_t fn)
+{
+	uintptr_t start = (uintptr_t)CodeCache;
+	return fn >= start && fn < start + ARM_JIT_CODE_SIZE;
+}
+
+extern "C" int arm_jit_catchup_cont(u32 proc, s32 self, s32 other, s32 s32next)
+{
+	if (self >= other || self >= s32next)
+		return 0;
+	if (!pspnds_jit_slice_live())
+		return 0;
+	armcpu_t *cpu = proc ? &NDS_ARM7 : &NDS_ARM9;
+	u32 mask = proc ? (CPU_FREEZE_WAIT_IRQ | CPU_FREEZE_OVERCLOCK_HACK) : CPU_FREEZE_WAIT_IRQ;
+	if (cpu->freeze & mask)
+		return 0;
+	if (nds.freezeBus)
+		return 0;
+	return 1;
+}
+
+extern "C" void arm_jit_publish_timer(const u64 *timer_base, s32 arm9, s32 arm7)
+{
+	nds_timer = *timer_base + (arm9 < arm7 ? arm9 : arm7);
+}
+
+static u32 slice_proc = 0;
+static s32 slice_arm9 = 0;
+static s32 slice_arm7 = 0;
+static s32 slice_limit = 0;
+static s32 slice_entry_self = 0;
+static s32 slice_entry_other = 0;
+static const u64 *slice_base = 0;
+static u32 slice_total = 0;
+u32 arm_jit_slice_total = 0;
+
+extern "C" void arm_jit_begin_exec(u32 proc, s32 arm9, s32 arm7, s32 limit, const u64 *timer_base)
+{
+	slice_proc = proc;
+	slice_arm9 = arm9;
+	slice_arm7 = arm7;
+	slice_limit = limit;
+	slice_entry_self = proc ? arm7 : arm9;
+	slice_entry_other = proc ? arm9 : arm7;
+	slice_base = timer_base;
+	slice_total = 0;
+	arm_jit_slice_total = 0;
+}
+
+extern "C" int arm_jit_block_continue(u32 cycles)
+{
+	slice_total += cycles;
+	arm_jit_slice_total = slice_total;
+	if (slice_proc)
+		slice_arm7 += (s32)(cycles << 1);
+	else
+		slice_arm9 += (s32)cycles;
+	if (slice_base)
+		nds_timer = *slice_base + (slice_arm9 < slice_arm7 ? slice_arm9 : slice_arm7);
+
+	s32 self = slice_proc ? slice_arm7 : slice_arm9;
+	if (self >= slice_limit)
+		return 0;
+	if (slice_entry_self >= slice_entry_other)
+		return 0;
+	if (self >= slice_entry_other)
+		return 0;
+	if (!pspnds_jit_slice_live())
+		return 0;
+	armcpu_t *cpu = slice_proc ? &NDS_ARM7 : &NDS_ARM9;
+	u32 mask = slice_proc ? (CPU_FREEZE_WAIT_IRQ | CPU_FREEZE_OVERCLOCK_HACK) : CPU_FREEZE_WAIT_IRQ;
+	if (cpu->freeze & mask)
+		return 0;
+	if (nds.freezeBus)
+		return 0;
+	return 1;
+}
 
 void arm_jit_reset(bool enable, bool suppress_msg)
 {
@@ -2003,26 +2234,40 @@ void arm_jit_reset(bool enable, bool suppress_msg)
 
    // MMU writes always clear JIT entries when HAVE_JIT is compiled in, even if
    // the interpreter is the active CPU. Map the banks before any RAM write.
+#ifdef PSP
+   pspnds_hw_mark("jit-map-begin");
+#endif
    init_jit_mem();
+#ifdef PSP
+   pspnds_hw_mark("jit-map-end");
+#endif
+
+   // Always drop compiled pointers. A later ROM load can run with the
+   // interpreter while the previous code cache is already gone.
+   #define JITFREE(x) memset(x,0,sizeof(x));
+      JITFREE(JIT.MAIN_MEM);
+      JITFREE(JIT.SWIRAM);
+      JITFREE(JIT.ARM9_ITCM);
+      JITFREE(JIT.ARM9_LCDC);
+      JITFREE(JIT.ARM9_BIOS);
+      JITFREE(JIT.ARM7_BIOS);
+      JITFREE(JIT.ARM7_ERAM);
+      JITFREE(JIT.ARM7_WIRAM);
+      JITFREE(JIT.ARM7_WRAM);
+   #undef JITFREE
+
+#ifdef PSP
+   pspnds_hw_mark("jit-tables-cleared");
+#endif
+   resetCodeCache();
+#ifdef PSP
+   pspnds_hw_mark("jit-cache-cleared");
+#endif
+   itp_desc_used = 0;
 
    if (enable)
    {
       //printf("JIT: max block size %d instruction(s)\n", CommonSettings.jit_max_block_size);
-
-      #define JITFREE(x) memset(x,0,sizeof(x));
-         JITFREE(JIT.MAIN_MEM);
-         JITFREE(JIT.SWIRAM);
-         JITFREE(JIT.ARM9_ITCM);
-         JITFREE(JIT.ARM9_LCDC);
-         JITFREE(JIT.ARM9_BIOS);
-         JITFREE(JIT.ARM7_BIOS);
-         JITFREE(JIT.ARM7_ERAM);
-         JITFREE(JIT.ARM7_WIRAM);
-         JITFREE(JIT.ARM7_WRAM);
-      #undef JITFREE
-
-     resetCodeCache();
-     itp_desc_used = 0;
    }
 }
 

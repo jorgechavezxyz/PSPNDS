@@ -2791,7 +2791,9 @@ typedef struct
 	WIFI_IOREG_MAP io;
 	RF2958_IOREG_MAP rf;
 	bb_t bb;
-	u8 RAM[0x2000];
+	// bb_t is 105 bytes, so this bank landed on an odd address. Allegrex
+	// faults on the halfword wifi RAM accesses below unless the bank is aligned.
+	u8 RAM[0x2000] FAST_ALIGN;
 	
 	s32 txCurrentSlot; // Possible values are declared in WifiTXLocIndex.
 	TXPacketInfo txPacketInfo[6];

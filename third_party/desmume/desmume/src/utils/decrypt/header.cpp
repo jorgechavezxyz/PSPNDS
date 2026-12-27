@@ -80,7 +80,10 @@ unsigned short CalcLogoCRC(Header &header)
  */
 int DetectRomType(const Header &header, char *secure)
 {
-	const u64 data = LE_TO_LOCAL_64(*(u64 *)secure);
+	const u8 *secureBytes = (const u8 *)secure;
+	const u64 data = LE_TO_LOCAL_64(
+		(u64)secureBytes[0] | ((u64)secureBytes[1] << 8) | ((u64)secureBytes[2] << 16) | ((u64)secureBytes[3] << 24) |
+		((u64)secureBytes[4] << 32) | ((u64)secureBytes[5] << 40) | ((u64)secureBytes[6] << 48) | ((u64)secureBytes[7] << 56));
 	
 	//this is attempting to check for an utterly invalid nds header
 	if(header.unitcode > 3) return ROMTYPE_INVALID;

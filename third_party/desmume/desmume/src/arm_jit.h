@@ -30,6 +30,12 @@ void arm_jit_reset(bool enable, bool suppress_msg = false);
 void arm_jit_close();
 void arm_jit_sync();
 template<int PROCNUM> u32 arm_jit_compile();
+#ifdef PSP
+extern "C" u32 arm_jit_call_native(ArmOpCompiled f);
+extern "C" int arm_jit_is_native(uintptr_t fn);
+extern "C" s32 arm_jit_catchup(u32 proc, s32 self, s32 other, s32 s32next, const u64 *timer_base);
+extern "C" void arm_jit_begin_exec(u32 proc, s32 arm9, s32 arm7, s32 limit, const u64 *timer_base);
+#endif
 
 //#define MAPPED_JIT_FUNCS: to define or not to define?
 //* x86 windows seems faster with NON-DEFINED

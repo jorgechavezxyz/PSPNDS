@@ -45,7 +45,7 @@ make compare
 
 PSP build output is `build/psp/EBOOT.PBP`. Copy it to `ms0:/PSP/GAME/PSPNDS/` and put ROMs in `ms0:/PSP/GAME/PSPNDS/ROMS/`. On first homebrew boot, PSPNDS writes `frame_top.ppm` and `frame_bot.ppm` after 30 frames.
 
-Create `pspnds-interpreter` next to the EBOOT to keep the interpreter. The dynarec also stays off if less than 768 KB is free after load.
+Create `pspnds-interpreter` next to the EBOOT to keep the interpreter. The dynarec also stays off if less than 768 KB is free after load. Create `pspnds-serial` to keep ARM and SoftRasterizer on the main CPU. Create `pspnds-arm7-parallel` to force ARM7 overlap in PPSSPP.
 
 Oracle compares for commercial titles must load the same `.dsv` the PSP build wrote. A fresh boot without that save will not match.
 
@@ -65,7 +65,7 @@ Oracle compares for commercial titles must load the same `.dsv` the PSP build wr
 PPSSPP 64 MB profile, latest notes in `docs/compat.md`:
 
 - Homebrew pattern matches the desktop oracle after 30 frames
-- Tetris DS frame 30 screens and PCs match the save-aware oracle; title about 15 FPS with dynarec
+- Tetris DS frame 30 screens and PCs match the save-aware oracle; title about 12-15 FPS with dynarec
 - Super Mario 64 DS frame 30 screens and PCs match; frame 90 about 3 FPS with 3D on
 - Castlevania: Dawn of Sorrow 64 MB boots; earlier interpreter title measurement was about 5 FPS
 - Pokemon Diamond 64 MB boots; copyright at frame 600 matches the oracle
@@ -73,25 +73,37 @@ PPSSPP 64 MB profile, latest notes in `docs/compat.md`:
 - Almost all frame time is in `NDS_exec`. SPU is negligible. SoftRasterizer is a real cost on Mario, but ARM emulation is still the larger share
 - Dynarec is only about as fast as the interpreter on Tetris title (15 vs 14 FPS)
 
+Real PSP-2000+ hardware bench, 333 MHz, warmup 45 / measure 90, `done=1`:
+
+- Media Engine ping succeeded: `ping256_us=2752`, `me=1`
+- Homebrew serial 1.35 FPS; ARM7 on the Media Engine 2.45 FPS
+- Tetris DS serial 15.14 FPS; SoftRasterizer offload 15.12 FPS; 3D off 15.15 FPS
+- Super Mario 64 DS serial 0.72 FPS; 3D off 0.73 FPS
+- Castlevania serial 1.65 FPS; 3D off 5.49 FPS
+- The first ARM7-on-ME commercial runs diverged and slowed down: Tetris 1.05 FPS with different PCs. The Media Engine and the main CPU do not share caches. The next hardware build routes MMU state through the uncached alias while ARM7 runs on the ME. That path still needs a hardware retest.
+
 ## What is already in the tree
 
 - Current DeSmuME core on PSP, with DS-mode 4 MB main RAM
 - Desktop oracle and save-aware commercial compares
 - ROM pager with a 2 MB heap cushion
 - Xiro MIPS dynarec wired to current `HAVE_JIT` dispatch
-- Hot helpers for ARM B/BL/BX/LDMIA/STMIA/CMP/TST and Thumb BL/BLX/BX/LDR literal
-- Native ARM byte/halfword loads and stores for immediate, unshifted register-offset, and common writeback forms
+- Hot helpers for ARM B/BL/BX/BLX/LDMIA/STMIA/LDMDB/STMDB/CMP/TST, MCR/MRC, MRS/MSR, SWP/SWPB, MLA, remaining interpreted ARM ALU, and Thumb BL/BLX/BX/LDR literal
+- Native ARM flag-setting ALU for ANDS/ORRS/EORS/MOVS/MVNS/SUBS/ADDS when Rd is not PC
+- Native ARM byte/halfword loads and stores for immediate, LSL#imm register-offset, and common writeback forms
 - GU present from DS BGR555 `nativeBuffer16`
-- Dual audio: Media Engine on hardware, `sceAudio-thread` fallback in PPSSPP
-- VFPU framebuffer clears and audio grain copy/mute
+- Dual audio: dedicated `sceAudio-thread`
+- Media Engine / worker offload for SoftRasterizer; ARM7 overlap only when the Media Engine is running
+- VFPU framebuffer clears, audio grain copy/mute, DMA/scanline copies, and 16-bit copy-or paths
 - `.dsv` saves next to the ROM
 
 ## What to do next
 
 1. Keep oracle matches while cutting ARM time. Size-1 dynarec overhead is the current ceiling.
-2. Find remaining hot interpreted ops that can compile or use helpers without breaking Tetris/Mario/homebrew frame-30 matches.
+2. Native ADC/SBC/RSC/BIC_S/TEQ/CMN and native CMP still need an accuracy proof; helpers already cover those interpreted forms.
 3. Re-measure Castlevania and Pokemon Diamond after the dynarec pass. Those FPS notes are older.
-4. Run a real PSP-2000+ hardware pass for Media Engine audio, cache, and timing. PPSSPP cannot load `me-core`.
-5. Only after accuracy holds, try larger dynarec blocks with a proven interleaving scheme.
+4. Retest Media Engine ARM7 on hardware after the uncached-MMU coherency change. SoftRasterizer offload did not move Tetris or Mario on the first hardware pass.
+5. Draw DS 3D with the PSP GE. Castlevania is the hardware title where 3D currently costs FPS; Tetris and the Mario boot sample are CPU-bound.
+6. Only after accuracy holds, try larger dynarec blocks with a proven interleaving scheme.
 
 Do not raise block size, turn off advanced timing, load whole ROMs into RAM, or skip ARM7/3D work unless a later accuracy check still matches the oracle.

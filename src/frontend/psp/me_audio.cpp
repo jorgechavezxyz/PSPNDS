@@ -1,14 +1,14 @@
 #include "me_audio.h"
+#include "me_worker.h"
 #include "vfpu_ops.h"
 
 #include <pspkernel.h>
 #include <pspaudio.h>
-#include <pspiofilemgr.h>
 #include <string.h>
 #include <stdio.h>
 
-// Media Engine offload for blocking sceAudio output. PPSSPP leaves ME
-// emulation off by default, so a main-CPU worker thread is the fallback.
+// Audio stays on its own thread so the Media Engine / worker can run ARM7
+// and raster jobs without blocking on sceAudio.
 
 static const int kGrain = 512;
 static const int kRingSamples = 4096;
@@ -79,38 +79,18 @@ static int audio_thread(SceSize, void *)
 	return 0;
 }
 
-#if defined(PSPNDS_USE_ME)
-#include <me-core-mapper/me-core.h>
-
-static volatile uint32_t s_meReady __attribute__((aligned(64))) = 0;
-static volatile uint32_t s_meStop __attribute__((aligned(64))) = 0;
-
-void meLibOnProcess(void)
+void me_worker_audio_poll()
 {
-	s_meReady = 1;
-	while (!s_meStop) {
-		if (ring_count() >= kGrain)
-			drain_one_grain();
-	}
-	s_meReady = 2;
 }
-
-static bool try_start_me()
-{
-	if (meLibDefaultInit() < 0)
-		return false;
-	for (int i = 0; i < 200 && s_meReady == 0; i++)
-		sceKernelDelayThread(1000);
-	return s_meReady == 1;
-}
-#endif
 
 bool me_audio_init()
 {
+	if (s_thread >= 0 && s_running)
+		return true;
 	s_read = 0;
 	s_write = 0;
 	s_running = 1;
-	s_usingMe = false;
+	s_usingMe = me_worker_using_me();
 	s_channel = sceAudioChReserve(PSP_AUDIO_NEXT_CHANNEL, kGrain, PSP_AUDIO_FORMAT_STEREO);
 	if (s_channel < 0) {
 		s_running = 0;
@@ -118,35 +98,17 @@ bool me_audio_init()
 		return false;
 	}
 
-#if defined(PSPNDS_USE_ME)
-	// me-core issues kernel syscalls that crash current PPSSPP. host0: is
-	// present in PPSSPP, so keep the Media Engine path for real hardware.
-	SceUID host = sceIoDopen("host0:/");
-	bool ppsspp = host >= 0;
-	if (ppsspp)
-		sceIoDclose(host);
-	if (!ppsspp && try_start_me()) {
-		s_usingMe = true;
-		s_backend = "MediaEngine";
-		printf("PSPNDS: audio output on Media Engine\n");
-		return true;
-	}
-	printf("PSPNDS: Media Engine unavailable, using audio thread\n");
-#endif
-
 	s_thread = sceKernelCreateThread("pspnds_audio", audio_thread, 0x12, 0x4000, 0, 0);
 	if (s_thread >= 0)
 		sceKernelStartThread(s_thread, 0, 0);
 	s_backend = "sceAudio-thread";
+	printf("PSPNDS: audio output on %s, worker=%s\n", s_backend, me_worker_backend_name());
 	return s_thread >= 0;
 }
 
 void me_audio_shutdown()
 {
 	s_running = 0;
-#if defined(PSPNDS_USE_ME)
-	s_meStop = 1;
-#endif
 	if (s_thread >= 0) {
 		sceKernelWaitThreadEnd(s_thread, 0);
 		sceKernelDeleteThread(s_thread);

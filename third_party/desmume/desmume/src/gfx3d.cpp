@@ -28,6 +28,9 @@
 //Water Horse Legend Of The Deep does seem to exercise the texture matrix stack, which does probably need to exist *but I'm not 100% sure)
 
 #include "gfx3d.h"
+#ifdef PSP
+#include "psp_mmu.h"
+#endif
 
 #include <assert.h>
 #include <math.h>
@@ -397,6 +400,15 @@ void GFX3D_LoadStateVertex(NDSVertex &vtx, EMUFILE &is)
 	vtx.color.g = legacyColor.g;
 	vtx.color.b = legacyColor.b;
 	vtx.color.a = 0;
+}
+
+void gfx3d_rebind_mmu()
+{
+#ifdef PSP
+	_GFX3D_IORegisterMap = (GFX3D_IOREG *)pspnds_adjust_ptr(_GFX3D_IORegisterMap ? (void *)_GFX3D_IORegisterMap : (void *)&MMU.ARM9_REG[0x0320]);
+#else
+	_GFX3D_IORegisterMap = (GFX3D_IOREG *)(&MMU.ARM9_REG[0x0320]);
+#endif
 }
 
 void gfx3d_init()

@@ -68,6 +68,10 @@
 #include "./utils/colorspacehandler/colorspacehandler.h"
 #include "filter/filter.h"
 #include "filter/xbrz.h"
+#ifdef PSP
+#include "psp_offload.h"
+#include "vfpu_ops.h"
+#endif
 
 static u8 modulate_table[64][64];
 static u8 decal_table[32][64][64];
@@ -1287,6 +1291,12 @@ FORCEINLINE void RasterizerUnit<RENDERER>::Render()
 	{
 		return;
 	}
+#ifdef PSP
+	if (this->_softRender->GetClippedPolyList() == NULL)
+	{
+		return;
+	}
+#endif
 	
 	Color4u8 *dstColor = this->_softRender->GetInUseFramebuffer32();
 	const size_t dstWidth = this->_softRender->GetFramebufferWidth();
@@ -1323,10 +1333,21 @@ FORCEINLINE void RasterizerUnit<RENDERER>::Render()
 			this->_SetupTexture(rawPoly, i);
 		}
 		
+#ifdef PSP
+		SoftRasterizerPrecalculation polyPrecalc[MAX_CLIPPED_VERTS];
+		if (softRastPrecalc == NULL)
+			this->_softRender->PrecalculatePoly(i, polyPrecalc);
+#endif
 		for (size_t j = 0; j < vertCount; j++)
 		{
 			this->_currentVtx[j] = &clippedPoly.vtx[j];
+#ifdef PSP
+			this->_currentPrecalc[j] = softRastPrecalc
+				? &softRastPrecalc[(i * MAX_CLIPPED_VERTS) + j]
+				: &polyPrecalc[j];
+#else
 			this->_currentPrecalc[j] = &softRastPrecalc[(i * MAX_CLIPPED_VERTS) + j];
+#endif
 		}
 		
 		for (size_t j = vertCount; j < MAX_CLIPPED_VERTS; j++)
@@ -1654,7 +1675,11 @@ Render3DError SoftRasterizerColorOut::FillColor32(const Color4u8 *src, const boo
 	}
 	else
 	{
+#ifdef PSP
+		vfpu_memcpy(mutableFramebuffer32, src32, this->_framebufferSize32);
+#else
 		memcpy(mutableFramebuffer32, src32, this->_framebufferSize32);
+#endif
 	}
 	
 	return error;
@@ -1941,8 +1966,16 @@ SoftRasterizerRenderer::SoftRasterizerRenderer()
 	_deviceInfo.maxAnisotropy = 1.0f;
 	_deviceInfo.maxSamples = 0;
 	
+#ifdef PSP
+	// Hardware has about 13 MB of heap after boot. The full clipped-poly copy
+	// plus the worst-case precalc table is more than 11 MB, so keep the
+	// geometry list in place and size the precalc table to the current frame.
+	_clippedPolyList = NULL;
+	_precalc = NULL;
+#else
 	_clippedPolyList = (CPoly *)malloc_alignedCacheLine(CLIPPED_POLYLIST_SIZE * sizeof(CPoly));
 	_precalc = (SoftRasterizerPrecalculation *)malloc_alignedCacheLine(CLIPPED_POLYLIST_SIZE * MAX_CLIPPED_VERTS * sizeof(SoftRasterizerPrecalculation));
+#endif
 	
 	_task = NULL;
 	
@@ -1965,6 +1998,11 @@ SoftRasterizerRenderer::SoftRasterizerRenderer()
 		_threadCount = SOFTRASTERIZER_MAX_THREADS;
 	}
 	
+#ifdef PSP
+	if (psp_offload_ready())
+		_threadCount = 2;
+#endif
+
 	if (_threadCount < 2)
 	{
 		_threadCount = 0;
@@ -1991,6 +2029,9 @@ SoftRasterizerRenderer::SoftRasterizerRenderer()
 	}
 	else
 	{
+#ifdef PSP
+		if (!psp_offload_ready())
+#endif
 		_task = new Task[_threadCount];
 		
 		_nativeLinesPerThread = GPU_FRAMEBUFFER_NATIVE_HEIGHT / _threadCount;
@@ -2015,6 +2056,10 @@ SoftRasterizerRenderer::SoftRasterizerRenderer()
 			_rasterizerUnit[i].SetSLI(_threadPostprocessParam[i].startLine, _threadPostprocessParam[i].endLine, false);
 			_rasterizerUnit[i].SetRenderer(this);
 			
+#ifdef PSP
+			if (psp_offload_ready())
+				continue;
+#endif
 			char name[16];
 			snprintf(name, 16, "rasterizer %d", (int)i);
 			
@@ -2044,6 +2089,11 @@ SoftRasterizerRenderer::SoftRasterizerRenderer()
 	}
 	else
 	{
+#ifdef PSP
+		if (psp_offload_ready())
+			printf("SoftRasterizer: Running with Media Engine / worker offload.\n");
+		else
+#endif
 		printf("SoftRasterizer: Running using %d additional %s. (Multithreading enabled.)\n",
 			   (int)_threadCount, (_threadCount == 1) ? "thread" : "threads");
 	}
@@ -2053,6 +2103,10 @@ SoftRasterizerRenderer::~SoftRasterizerRenderer()
 {
 	for (size_t i = 0; i < this->_threadCount; i++)
 	{
+#ifdef PSP
+		if (psp_offload_ready())
+			break;
+#endif
 		this->_task[i].finish();
 		this->_task[i].shutdown();
 	}
@@ -2069,8 +2123,12 @@ SoftRasterizerRenderer::~SoftRasterizerRenderer()
 	free_aligned(this->_precalc);
 	this->_precalc = NULL;
 	
+#ifdef PSP
+	this->_clippedPolyList = NULL;
+#else
 	free_aligned(this->_clippedPolyList);
 	this->_clippedPolyList = NULL;
+#endif
 }
 
 void SoftRasterizerRenderer::__InitTables()
@@ -2115,69 +2173,71 @@ void SoftRasterizerRenderer::GetAndLoadAllTextures()
 	}
 }
 
-void SoftRasterizerRenderer::RasterizerPrecalculate()
+void SoftRasterizerRenderer::PrecalculatePoly(size_t polyIndex, SoftRasterizerPrecalculation *out)
 {
-	for (size_t i = 0, precalcIdx = 0; i < this->_clippedPolyCount; i++)
+	const CPoly &cPoly = this->_clippedPolyList[polyIndex];
+	const size_t polyType = cPoly.type;
+
+	for (size_t j = 0; j < polyType; j++)
 	{
-		const CPoly &cPoly = this->_clippedPolyList[i];
-		const size_t polyType = cPoly.type;
-		
-		precalcIdx = i * MAX_CLIPPED_VERTS;
-		
-		for (size_t j = 0; j < polyType; j++)
+		const NDSVertex &vtx = cPoly.vtx[j];
+		SoftRasterizerPrecalculation &precalc = out[j];
+
+		const s32 x = Ceil16_16(vtx.position.x);
+		const s32 y = Ceil16_16(vtx.position.y);
+		precalc.positionCeil.x = (s64)x;
+		precalc.positionCeil.y = (s64)y;
+
+		precalc.zPosition = (s64)vtx.position.z * (1LL << Z_EXTRAPRECISION);
+		precalc.yPrestep = ((s64)y * (1LL << 16)) - (s64)vtx.position.y; // 48.16 - 16.16
+
+		precalc.zPositionNormalized = (float)( (double)vtx.position.z / (double)(0x7FFFFFFF) );
+		precalc.yPrestepNormalized = (float)( (double)precalc.yPrestep / 65536.0 );
+
+		if (vtx.position.w != 0)
 		{
-			const NDSVertex &vtx = cPoly.vtx[j];
-			SoftRasterizerPrecalculation &precalc = this->_precalc[precalcIdx];
-			
-			const s32 x = Ceil16_16(vtx.position.x);
-			const s32 y = Ceil16_16(vtx.position.y);
-			precalc.positionCeil.x = (s64)x;
-			precalc.positionCeil.y = (s64)y;
-			
-			precalc.zPosition = (s64)vtx.position.z * (1LL << Z_EXTRAPRECISION);
-			precalc.yPrestep = ((s64)y * (1LL << 16)) - (s64)vtx.position.y; // 48.16 - 16.16
-			
-			precalc.zPositionNormalized = (float)( (double)vtx.position.z / (double)(0x7FFFFFFF) );
-			precalc.yPrestepNormalized = (float)( (double)precalc.yPrestep / 65536.0 );
-			
-			if (vtx.position.w != 0)
-			{
-				precalc.invWPosition = (1LL << W_PRECISION) / (s64)vtx.position.w;
-				precalc.texCoord.s = (s64)vtx.texCoord.s * (1LL << TC_PRECISION) / (s64)vtx.position.w;
-				precalc.texCoord.t = (s64)vtx.texCoord.t * (1LL << TC_PRECISION) / (s64)vtx.position.w;
-				precalc.color.r = (s64)vtx.color.r * (1LL << W_PRECISION) / (s64)vtx.position.w;
-				precalc.color.g = (s64)vtx.color.g * (1LL << W_PRECISION) / (s64)vtx.position.w;
-				precalc.color.b = (s64)vtx.color.b * (1LL << W_PRECISION) / (s64)vtx.position.w;
-				
-				const float invWTCFloat = 256.0f / (float)vtx.position.w;
-				const float invWFloat = 4096.0f / (float)vtx.position.w;
-				precalc.invWPositionNormalized = invWFloat;
-				precalc.texCoordNormalized.u = (float)vtx.texCoord.u * invWTCFloat;
-				precalc.texCoordNormalized.v = (float)vtx.texCoord.v * invWTCFloat;
-				precalc.colorNormalized.r = (float)vtx.color.r * invWFloat;
-				precalc.colorNormalized.g = (float)vtx.color.g * invWFloat;
-				precalc.colorNormalized.b = (float)vtx.color.b * invWFloat;
-			}
-			else
-			{
-				precalc.invWPosition = (1LL << W_PRECISION) / (1LL << 12);
-				precalc.texCoord.s = (s64)vtx.texCoord.s * (1LL << TC_PRECISION) / (1LL << 12);
-				precalc.texCoord.t = (s64)vtx.texCoord.t * (1LL << TC_PRECISION) / (1LL << 12);
-				precalc.color.r = (s64)vtx.color.r * (1LL << W_PRECISION) / (1LL << 12);
-				precalc.color.g = (s64)vtx.color.g * (1LL << W_PRECISION) / (1LL << 12);
-				precalc.color.b = (s64)vtx.color.b * (1LL << W_PRECISION) / (1LL << 12);
-				
-				precalc.invWPositionNormalized = 1.0f;
-				precalc.texCoordNormalized.u = (float)vtx.texCoord.u / 16.0f;
-				precalc.texCoordNormalized.v = (float)vtx.texCoord.v / 16.0f;
-				precalc.colorNormalized.r = (float)vtx.color.r;
-				precalc.colorNormalized.g = (float)vtx.color.g;
-				precalc.colorNormalized.b = (float)vtx.color.b;
-			}
-			
-			precalcIdx++;
+			precalc.invWPosition = (1LL << W_PRECISION) / (s64)vtx.position.w;
+			precalc.texCoord.s = (s64)vtx.texCoord.s * (1LL << TC_PRECISION) / (s64)vtx.position.w;
+			precalc.texCoord.t = (s64)vtx.texCoord.t * (1LL << TC_PRECISION) / (s64)vtx.position.w;
+			precalc.color.r = (s64)vtx.color.r * (1LL << W_PRECISION) / (s64)vtx.position.w;
+			precalc.color.g = (s64)vtx.color.g * (1LL << W_PRECISION) / (s64)vtx.position.w;
+			precalc.color.b = (s64)vtx.color.b * (1LL << W_PRECISION) / (s64)vtx.position.w;
+
+			const float invWTCFloat = 256.0f / (float)vtx.position.w;
+			const float invWFloat = 4096.0f / (float)vtx.position.w;
+			precalc.invWPositionNormalized = invWFloat;
+			precalc.texCoordNormalized.u = (float)vtx.texCoord.u * invWTCFloat;
+			precalc.texCoordNormalized.v = (float)vtx.texCoord.v * invWTCFloat;
+			precalc.colorNormalized.r = (float)vtx.color.r * invWFloat;
+			precalc.colorNormalized.g = (float)vtx.color.g * invWFloat;
+			precalc.colorNormalized.b = (float)vtx.color.b * invWFloat;
+		}
+		else
+		{
+			precalc.invWPosition = (1LL << W_PRECISION) / (1LL << 12);
+			precalc.texCoord.s = (s64)vtx.texCoord.s * (1LL << TC_PRECISION) / (1LL << 12);
+			precalc.texCoord.t = (s64)vtx.texCoord.t * (1LL << TC_PRECISION) / (1LL << 12);
+			precalc.color.r = (s64)vtx.color.r * (1LL << W_PRECISION) / (1LL << 12);
+			precalc.color.g = (s64)vtx.color.g * (1LL << W_PRECISION) / (1LL << 12);
+			precalc.color.b = (s64)vtx.color.b * (1LL << W_PRECISION) / (1LL << 12);
+
+			precalc.invWPositionNormalized = 1.0f;
+			precalc.texCoordNormalized.u = (float)vtx.texCoord.u / 16.0f;
+			precalc.texCoordNormalized.v = (float)vtx.texCoord.v / 16.0f;
+			precalc.colorNormalized.r = (float)vtx.color.r;
+			precalc.colorNormalized.g = (float)vtx.color.g;
+			precalc.colorNormalized.b = (float)vtx.color.b;
 		}
 	}
+}
+
+void SoftRasterizerRenderer::RasterizerPrecalculate()
+{
+	if (this->_precalc == NULL)
+		return;
+
+	for (size_t i = 0; i < this->_clippedPolyCount; i++)
+		this->PrecalculatePoly(i, this->_precalc + (i * MAX_CLIPPED_VERTS));
 }
 
 Render3DError SoftRasterizerRenderer::ApplyRenderingSettings(const GFX3D_State &renderState)
@@ -2194,6 +2254,10 @@ Render3DError SoftRasterizerRenderer::BeginRender(const GFX3D_State &renderState
 	// Force all threads to finish before rendering with new data
 	for (size_t i = 0; i < this->_threadCount; i++)
 	{
+#ifdef PSP
+		if (psp_offload_ready())
+			break;
+#endif
 		this->_task[i].finish();
 	}
 	
@@ -2201,15 +2265,36 @@ Render3DError SoftRasterizerRenderer::BeginRender(const GFX3D_State &renderState
 	this->currentRenderState = (GFX3D_State *)&renderState;
 	this->_clippedPolyCount = renderGList.clippedPolyCount;
 	this->_clippedPolyOpaqueCount = renderGList.clippedPolyOpaqueCount;
+#ifdef PSP
+	this->_clippedPolyList = (CPoly *)renderGList.clippedPolyList;
+	free_aligned(this->_precalc);
+	this->_precalc = NULL;
+	if (this->_clippedPolyCount > 0)
+	{
+		this->_precalc = (SoftRasterizerPrecalculation *)malloc_alignedCacheLine(
+			this->_clippedPolyCount * MAX_CLIPPED_VERTS * sizeof(SoftRasterizerPrecalculation));
+	}
+#else
 	memcpy(this->_clippedPolyList, renderGList.clippedPolyList, this->_clippedPolyCount * sizeof(CPoly));
+#endif
 	this->_rawPolyList = (POLY *)renderGList.rawPolyList;
 	
 	const bool doMultithreadedStateSetup = (this->_threadCount >= 2);
 	
 	if (doMultithreadedStateSetup)
 	{
-		this->_task[0].execute(&SoftRasterizer_RunGetAndLoadAllTextures, this);
-		this->_task[1].execute(&SoftRasterizer_RunRasterizerPrecalculate, this);
+#ifdef PSP
+		if (psp_offload_ready())
+		{
+			psp_offload_call_start(&SoftRasterizer_RunRasterizerPrecalculate, this);
+			SoftRasterizer_RunGetAndLoadAllTextures(this);
+		}
+		else
+#endif
+		{
+			this->_task[0].execute(&SoftRasterizer_RunGetAndLoadAllTextures, this);
+			this->_task[1].execute(&SoftRasterizer_RunRasterizerPrecalculate, this);
+		}
 	}
 	else
 	{
@@ -2232,8 +2317,15 @@ Render3DError SoftRasterizerRenderer::BeginRender(const GFX3D_State &renderState
 	
 	if (doMultithreadedStateSetup)
 	{
-		this->_task[1].finish();
-		this->_task[0].finish();
+#ifdef PSP
+		if (psp_offload_ready())
+			psp_offload_call_finish();
+		else
+#endif
+		{
+			this->_task[1].finish();
+			this->_task[0].finish();
+		}
 	}
 	
 	this->_lastBoundColorOut = this->_colorOut->BindRenderer();
@@ -2246,6 +2338,25 @@ Render3DError SoftRasterizerRenderer::RenderGeometry()
 	// Render the geometry
 	if (this->_threadCount > 0)
 	{
+#ifdef PSP
+		if (psp_offload_ready())
+		{
+			if (this->_enableLineHack)
+			{
+				psp_offload_call_start(&SoftRasterizer_RunRasterizerUnit<true>, &this->_rasterizerUnit[1]);
+				SoftRasterizer_RunRasterizerUnit<true>(&this->_rasterizerUnit[0]);
+			}
+			else
+			{
+				psp_offload_call_start(&SoftRasterizer_RunRasterizerUnit<false>, &this->_rasterizerUnit[1]);
+				SoftRasterizer_RunRasterizerUnit<false>(&this->_rasterizerUnit[0]);
+			}
+			psp_offload_call_finish();
+			this->_renderGeometryNeedsFinish = false;
+			texCache.Evict();
+			return RENDER3DERROR_NOERR;
+		}
+#endif
 		if (this->_enableLineHack)
 		{
 			for (size_t i = 0; i < this->_threadCount; i++)
@@ -2534,9 +2645,20 @@ Render3DError SoftRasterizerRenderer::ClearUsingValues(const Color4u8 &clearColo
 	
 	if (doMultithreadedClear)
 	{
-		for (size_t threadIndex = 0; threadIndex < this->_threadCount; threadIndex++)
+#ifdef PSP
+		if (psp_offload_ready())
 		{
-			this->_task[threadIndex].execute(&SoftRasterizer_RunClearUsingValues, &this->_threadClearParam[threadIndex]);
+			psp_offload_call_start(&SoftRasterizer_RunClearUsingValues, &this->_threadClearParam[1]);
+			SoftRasterizer_RunClearUsingValues(&this->_threadClearParam[0]);
+			psp_offload_call_finish();
+		}
+		else
+#endif
+		{
+			for (size_t threadIndex = 0; threadIndex < this->_threadCount; threadIndex++)
+			{
+				this->_task[threadIndex].execute(&SoftRasterizer_RunClearUsingValues, &this->_threadClearParam[threadIndex]);
+			}
 		}
 	}
 	else
@@ -2546,9 +2668,14 @@ Render3DError SoftRasterizerRenderer::ClearUsingValues(const Color4u8 &clearColo
 	
 	if (doMultithreadedClear)
 	{
-		for (size_t threadIndex = 0; threadIndex < this->_threadCount; threadIndex++)
+#ifdef PSP
+		if (!psp_offload_ready())
+#endif
 		{
-			this->_task[threadIndex].finish();
+			for (size_t threadIndex = 0; threadIndex < this->_threadCount; threadIndex++)
+			{
+				this->_task[threadIndex].finish();
+			}
 		}
 	}
 	
@@ -2559,9 +2686,14 @@ Render3DError SoftRasterizerRenderer::Reset()
 {
 	if (this->_threadCount > 0)
 	{
-		for (size_t i = 0; i < this->_threadCount; i++)
+#ifdef PSP
+		if (!psp_offload_ready())
+#endif
 		{
-			this->_task[i].finish();
+			for (size_t i = 0; i < this->_threadCount; i++)
+			{
+				this->_task[i].finish();
+			}
 		}
 	}
 	
@@ -2569,7 +2701,13 @@ Render3DError SoftRasterizerRenderer::Reset()
 	
 	this->_colorOut->Reset();
 	texCache.Reset();
-	memset(this->_precalc, 0, CLIPPED_POLYLIST_SIZE * MAX_CLIPPED_VERTS * sizeof(SoftRasterizerPrecalculation));
+#ifdef PSP
+	free_aligned(this->_precalc);
+	this->_precalc = NULL;
+#else
+	if (this->_precalc)
+		memset(this->_precalc, 0, CLIPPED_POLYLIST_SIZE * MAX_CLIPPED_VERTS * sizeof(SoftRasterizerPrecalculation));
+#endif
 	
 	return RENDER3DERROR_NOERR;
 }
@@ -2609,6 +2747,10 @@ Render3DError SoftRasterizerRenderer::RenderFinish()
 		this->_renderGeometryNeedsFinish = false;
 		for (size_t i = 0; i < this->_threadCount; i++)
 		{
+#ifdef PSP
+			if (psp_offload_ready())
+				break;
+#endif
 			this->_task[i].finish();
 		}
 		
@@ -2618,20 +2760,39 @@ Render3DError SoftRasterizerRenderer::RenderFinish()
 		// Do multithreaded post-processing.
 		if (this->_enableEdgeMark || this->_enableFog)
 		{
-			for (size_t i = 0; i < this->_threadCount; i++)
+#ifdef PSP
+			if (psp_offload_ready())
 			{
-				this->_threadPostprocessParam[i].enableEdgeMarking = this->_enableEdgeMark;
-				this->_threadPostprocessParam[i].enableFog = this->_enableFog;
-				this->_threadPostprocessParam[i].fogColor = this->currentRenderState->fogColor;
-				this->_threadPostprocessParam[i].fogAlphaOnly = (this->currentRenderState->DISP3DCNT.FogOnlyAlpha != 0);
-				
-				this->_task[i].execute(&SoftRasterizer_RunRenderEdgeMarkAndFog, &this->_threadPostprocessParam[i]);
+				this->_threadPostprocessParam[0].enableEdgeMarking = this->_enableEdgeMark;
+				this->_threadPostprocessParam[0].enableFog = this->_enableFog;
+				this->_threadPostprocessParam[0].fogColor = this->currentRenderState->fogColor;
+				this->_threadPostprocessParam[0].fogAlphaOnly = (this->currentRenderState->DISP3DCNT.FogOnlyAlpha != 0);
+				this->_threadPostprocessParam[1].enableEdgeMarking = this->_enableEdgeMark;
+				this->_threadPostprocessParam[1].enableFog = this->_enableFog;
+				this->_threadPostprocessParam[1].fogColor = this->currentRenderState->fogColor;
+				this->_threadPostprocessParam[1].fogAlphaOnly = (this->currentRenderState->DISP3DCNT.FogOnlyAlpha != 0);
+				psp_offload_call_start(&SoftRasterizer_RunRenderEdgeMarkAndFog, &this->_threadPostprocessParam[1]);
+				SoftRasterizer_RunRenderEdgeMarkAndFog(&this->_threadPostprocessParam[0]);
+				psp_offload_call_finish();
 			}
-			
-			// Allow for post-processing to finish.
-			for (size_t i = 0; i < this->_threadCount; i++)
+			else
+#endif
 			{
-				this->_task[i].finish();
+				for (size_t i = 0; i < this->_threadCount; i++)
+				{
+					this->_threadPostprocessParam[i].enableEdgeMarking = this->_enableEdgeMark;
+					this->_threadPostprocessParam[i].enableFog = this->_enableFog;
+					this->_threadPostprocessParam[i].fogColor = this->currentRenderState->fogColor;
+					this->_threadPostprocessParam[i].fogAlphaOnly = (this->currentRenderState->DISP3DCNT.FogOnlyAlpha != 0);
+					
+					this->_task[i].execute(&SoftRasterizer_RunRenderEdgeMarkAndFog, &this->_threadPostprocessParam[i]);
+				}
+				
+				// Allow for post-processing to finish.
+				for (size_t i = 0; i < this->_threadCount; i++)
+				{
+					this->_task[i].finish();
+				}
 			}
 		}
 		

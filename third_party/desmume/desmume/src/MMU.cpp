@@ -38,6 +38,12 @@
 #include "mc.h"
 #include "slot1.h"
 #include "slot2.h"
+#ifdef PSP
+#include "hw_mark.h"
+#endif
+#ifdef PSP
+#include "vfpu_ops.h"
+#endif
 #include "mic.h"
 #include "movie.h"
 #include "readwrite.h"
@@ -161,9 +167,15 @@ void mmu_log_debug_ARM7(u32 adr, const char *fmt, ...)
 //#define LOG_DMA2
 //#define LOG_DIV
 
-MMU_struct MMU;
+#ifdef PSP
+CACHE_ALIGN MMU_struct MMU_storage;
+MMU_struct_new MMU_new_storage;
+MMU_struct_timing MMU_timing_storage;
+#else
+CACHE_ALIGN MMU_struct MMU;
 MMU_struct_new MMU_new;
 MMU_struct_timing MMU_timing;
+#endif
 
 u8 * MMU_struct::MMU_MEM[2][256] = {
 	//arm9
@@ -1030,7 +1042,13 @@ void MMU_Reset()
 	MMU.dscard[1].transfer_count = 0;
 	MMU.dscard[1].mode = eCardMode_RAW;
 
+#ifdef PSP
+	pspnds_hw_mark("mmu-backup-begin");
+#endif
 	reconstruct(&MMU_new);
+#ifdef PSP
+	pspnds_hw_mark("mmu-backup-end");
+#endif
 
 	MMU_timing.arm7codeFetch.Reset();
 	MMU_timing.arm7dataFetch.Reset();
@@ -1340,7 +1358,12 @@ void DESMUME_FASTCALL MMU_writeToGCControl(u32 val)
 	}
 
 	//pluck out the command registers into a more convenient format
-	GC_Command rawcmd = *(GC_Command*)&MMU.MMU_MEM[PROCNUM][0x40][0x1A8];
+	GC_Command rawcmd;
+	{
+		const u8 *cmd = MMU.MMU_MEM[PROCNUM][0x40] + 0x1A8;
+		for (int i = 0; i < 8; i++)
+			rawcmd.bytes[i] = cmd[i];
+	}
 
 	//when writing a 1 to the start bit, a command runs.
 	//the command is transferred to the GC during the next 8 clocks
@@ -2342,6 +2365,35 @@ void DmaController::doCopy()
 	//we might make another function to do just the raw copy op which can use them with checks
 	//outside the loop
 	int time_elapsed = 0;
+#ifdef PSP
+	const u32 mainMask = (sz == 4) ? _MMU_MAIN_MEM_MASK32 : _MMU_MAIN_MEM_MASK16;
+	const u32 src0 = src & mainMask;
+	const u32 dst0 = dst & mainMask;
+	const bool srcMain = ((src & 0x0F000000) == 0x02000000)
+		&& !(PROCNUM == ARMCPU_ARM9 && ((src & ~0x3FFF) == MMU.DTCMRegion));
+	const bool dstMain = ((dst & 0x0F000000) == 0x02000000)
+		&& !(PROCNUM == ARMCPU_ARM9 && ((dst & ~0x3FFF) == MMU.DTCMRegion));
+	const bool noWrap = todo > 0 && (src0 + todo * sz) <= 0x400000 && (dst0 + todo * sz) <= 0x400000;
+	const bool noOverlap = dst0 + todo * sz <= src0 || src0 + todo * sz <= dst0;
+	if (srcinc == sz && dstinc == sz && srcMain && dstMain && noWrap && noOverlap && todo >= 8) {
+		for (s32 i = (s32)todo; i > 0; i--) {
+			if (sz == 4) {
+				time_elapsed += _MMU_accesstime<PROCNUM,MMU_AT_DMA,32,MMU_AD_READ,TRUE>(src,true);
+				time_elapsed += _MMU_accesstime<PROCNUM,MMU_AT_DMA,32,MMU_AD_WRITE,TRUE>(dst,true);
+			} else {
+				time_elapsed += _MMU_accesstime<PROCNUM,MMU_AT_DMA,16,MMU_AD_READ,TRUE>(src,true);
+				time_elapsed += _MMU_accesstime<PROCNUM,MMU_AT_DMA,16,MMU_AD_WRITE,TRUE>(dst,true);
+			}
+			src += sz;
+			dst += sz;
+		}
+		vfpu_memcpy(MMU.MAIN_MEM + dst0, MMU.MAIN_MEM + src0, todo * sz);
+#ifdef HAVE_JIT
+		for (u32 off = 0; off < todo * sz; off += 2)
+			pspnds_jit_invalidate_main(dst0 + off, _MMU_MAIN_MEM_MASK16, 1);
+#endif
+	} else
+#endif
 	if(sz==4) {
 		for(s32 i=(s32)todo; i>0; i--)
 		{

@@ -16,6 +16,9 @@
 */
 
 #include "GPU_Operations.h"
+#ifdef PSP
+#include "vfpu_ops.h"
+#endif
 
 
 static size_t _gpuLargestDstLineCount = 1;
@@ -833,7 +836,11 @@ static FORCEINLINE void __CopyLineSingle(void *__restrict dst, const void *__res
 	else
 #endif
 	{
+#ifdef PSP
+		vfpu_memcpy(dst, src, GPU_FRAMEBUFFER_NATIVE_WIDTH * ELEMENTSIZE);
+#else
 		memcpy(dst, src, GPU_FRAMEBUFFER_NATIVE_WIDTH * ELEMENTSIZE);
+#endif
 	}
 }
 

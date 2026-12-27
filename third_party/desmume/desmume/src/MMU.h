@@ -386,19 +386,21 @@ typedef union
 struct MMU_struct 
 {
 	//ARM9 mem
-	u8 ARM9_ITCM[0x8000];
-	u8 ARM9_DTCM[0x4000];
+	// Allegrex faults on unaligned 16/32-bit access. Keep every bank that
+	// T1Read/WriteWord/Long touches 4-byte aligned.
+	FAST_ALIGN u8 ARM9_ITCM[0x8000];
+	FAST_ALIGN u8 ARM9_DTCM[0x4000];
 
 	//u8 MAIN_MEM[4*1024*1024]; //expanded from 4MB to 8MB to support debug consoles
 	//u8 MAIN_MEM[8*1024*1024]; //expanded from 8MB to 16MB to support dsi
 #ifdef PSP
-	u8 MAIN_MEM[4*1024*1024]; // DS mode only; PSP-2000 has 64 MB total
-	u8 ARM9_REG[0x10000];
+	FAST_ALIGN u8 MAIN_MEM[4*1024*1024]; // DS mode only; PSP-2000 has 64 MB total
+	FAST_ALIGN u8 ARM9_REG[0x10000];
 #else
 	u8 MAIN_MEM[16*1024*1024]; //expanded from 8MB to 16MB to support dsi
 	u8 ARM9_REG[0x1000000]; //this variable is evil and should be removed by correctly emulating all registers.
 #endif
-	u8 ARM9_BIOS[0x8000];
+	FAST_ALIGN u8 ARM9_BIOS[0x8000];
 	CACHE_ALIGN u8 ARM9_VMEM[0x800];
 	
 	//an extra 128KB for blank memory, directly after arm9_lcd, so that
@@ -407,7 +409,7 @@ struct MMU_struct
 	CACHE_ALIGN u8 ARM9_LCD[0xA4000 + 0x20000];
 	u8 *blank_memory;
 	
-    u8 ARM9_OAM[0x800];
+	FAST_ALIGN u8 ARM9_OAM[0x800];
 
 	u8* ExtPal[2][4];
 	u8* ObjExtPal[2][2];
@@ -418,10 +420,10 @@ struct MMU_struct
 	} texInfo;
 
 	//ARM7 mem
-	u8 ARM7_BIOS[0x4000];
-	u8 ARM7_ERAM[0x10000]; //64KB of exclusive WRAM
-	u8 ARM7_REG[0x10000];
-	u8 ARM7_WIRAM[0x10000]; //WIFI ram
+	FAST_ALIGN u8 ARM7_BIOS[0x4000];
+	FAST_ALIGN u8 ARM7_ERAM[0x10000]; //64KB of exclusive WRAM
+	FAST_ALIGN u8 ARM7_REG[0x10000];
+	FAST_ALIGN u8 ARM7_WIRAM[0x10000]; //WIFI ram
 
 	// VRAM mapping
 	u8 VRAM_MAP[4][32];
@@ -429,15 +431,16 @@ struct MMU_struct
 	u8 LCDCenable[10];
 
 	//32KB of shared WRAM - can be switched between ARM7 & ARM9 in two blocks
-	u8 SWIRAM[0x8000];
+	// LCDCenable is 10 bytes, so this bank was only 2-byte aligned.
+	FAST_ALIGN u8 SWIRAM[0x8000];
 
 	//Unused ram
-	u8 UNUSED_RAM[4];
+	FAST_ALIGN u8 UNUSED_RAM[4];
 
 	//this is here so that we can trap glitchy emulator code
 	//which is accessing offsets 5,6,7 of unused ram due to unaligned accesses
 	//(also since the emulator doesn't prevent unaligned accesses)
-	u8 MORE_UNUSED_RAM[4];
+	FAST_ALIGN u8 MORE_UNUSED_RAM[4];
 
 	static u8 * MMU_MEM[2][256];
 	static u32 MMU_MASK[2][256];
@@ -532,8 +535,16 @@ struct MMU_struct_new
 	bool is_dma(const u32 adr);
 };
 
+#ifdef PSP
+#include "psp_mmu.h"
+extern MMU_struct MMU_storage;
+extern MMU_struct_new MMU_new_storage;
+#define MMU (*pspnds_mmu())
+#define MMU_new (*pspnds_mmu_new())
+#else
 extern MMU_struct MMU;
 extern MMU_struct_new MMU_new;
+#endif
 
 
 struct armcpu_memory_iface

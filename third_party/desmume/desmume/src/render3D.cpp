@@ -62,13 +62,21 @@ void Render3D_Init()
 
 void Render3D_DeInit()
 {
-	gpu3D->NDS_3D_Close();
+	if (gpu3D != NULL)
+		gpu3D->NDS_3D_Close();
+
+	if ((CurrentRenderer != NULL) && (CurrentRenderer != BaseRenderer))
+		delete CurrentRenderer;
+	CurrentRenderer = NULL;
 	
 	delete BaseRenderer;
 	BaseRenderer = NULL;
 	
 	delete BaseColorOut;
 	BaseColorOut = NULL;
+
+	gpu3D = &gpu3DNull;
+	cur3DCore = RENDERID_NULL;
 }
 
 Render3D* Render3DBaseCreate()

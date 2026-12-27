@@ -227,6 +227,7 @@ public:
 	
 	void GetAndLoadAllTextures();
 	void RasterizerPrecalculate();
+	void PrecalculatePoly(size_t polyIndex, SoftRasterizerPrecalculation *out);
 	Render3DError RenderEdgeMarkingAndFog(const SoftRasterizerPostProcessParams &param);
 	
 	SoftRasterizerTexture* GetLoadedTextureFromPolygon(const POLY &thePoly, bool enableTexturing);

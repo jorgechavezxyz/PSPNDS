@@ -31,7 +31,7 @@
 #define SETTINGS_SIZE (sizeof(FWUserSettings) + WIFI_SETTINGS_SIZE + WIFI_AP_SETTINGS_SIZE)
 #define DFC_FILE_SIZE (SETTINGS_SIZE + DFC_ID_SIZE)
 
-static _KEY1	enc(&MMU.ARM7_BIOS[0x0030]);
+_KEY1	enc(&MMU.ARM7_BIOS[0x0030]);
 const char *defaultNickname = DESMUME_NAME;
 const char *defaultMessage = DESMUME_NAME " makes you happy!";
 const char *defaultMacAddressStr = "0009BF123456";
@@ -324,7 +324,10 @@ bool CFIRMWARE::unpack()
 	u32 ARM9bootAddr = part1ram;
 	u32 ARM7bootAddr = part2ram;
 
-	u32 identifierValue = *((u32 *)(&this->_header.identifier[0]));
+	u32 identifierValue = (u32)this->_header.identifier[0]
+		| ((u32)this->_header.identifier[1] << 8)
+		| ((u32)this->_header.identifier[2] << 16)
+		| ((u32)this->_header.identifier[3] << 24);
 	enc.init(identifierValue, 1, 0xC);
 
 #if 0
@@ -585,6 +588,11 @@ void* CFIRMWARE::getTouchCalibrate()
 }
 
 //=====================================================================================================
+static bool firmwareIPv4Present(const u8 address[4])
+{
+	return address[0] != 0 || address[1] != 0 || address[2] != 0 || address[3] != 0;
+}
+
 static u32 calc_CRC16(u32 start, const void *inBuffer, int count)
 {
 	int i,j;
@@ -1041,9 +1049,9 @@ void NDS_ApplyFirmwareSettingsWithConfig(NDSFirmwareData *outFirmware, const Fir
 	wifiAP1.wfcUserID[5] = inConfig.WFCUserID[5];
 	
 	// WiFi profiles
-	if ( ((*(u32 *)inConfig.ipv4Address_AP1 != 0) && (*(u32 *)inConfig.ipv4Gateway_AP1 != 0) && (inConfig.subnetMask_AP1 != 0)) ||
-		  (*(u32 *)inConfig.ipv4PrimaryDNS_AP1 != 0) ||
-		  (*(u32 *)inConfig.ipv4SecondaryDNS_AP1 != 0) )
+	if ( (firmwareIPv4Present(inConfig.ipv4Address_AP1) && firmwareIPv4Present(inConfig.ipv4Gateway_AP1) && (inConfig.subnetMask_AP1 != 0)) ||
+		  firmwareIPv4Present(inConfig.ipv4PrimaryDNS_AP1) ||
+		  firmwareIPv4Present(inConfig.ipv4SecondaryDNS_AP1) )
 	{
 		wifiAP1.SSID[0] = 'S';
 		wifiAP1.SSID[1] = 'o';
@@ -1075,9 +1083,9 @@ void NDS_ApplyFirmwareSettingsWithConfig(NDSFirmwareData *outFirmware, const Fir
 		wifiAP1.configureMode = 0xFF;
 	}
 	
-	if ( ((*(u32 *)inConfig.ipv4Address_AP2 != 0) && (*(u32 *)inConfig.ipv4Gateway_AP2 != 0) && (inConfig.subnetMask_AP2 != 0)) ||
-		  (*(u32 *)inConfig.ipv4PrimaryDNS_AP2 != 0) ||
-		  (*(u32 *)inConfig.ipv4SecondaryDNS_AP2 != 0) )
+	if ( (firmwareIPv4Present(inConfig.ipv4Address_AP2) && firmwareIPv4Present(inConfig.ipv4Gateway_AP2) && (inConfig.subnetMask_AP2 != 0)) ||
+		  firmwareIPv4Present(inConfig.ipv4PrimaryDNS_AP2) ||
+		  firmwareIPv4Present(inConfig.ipv4SecondaryDNS_AP2) )
 	{
 		wifiAP2.SSID[0] = 'S';
 		wifiAP2.SSID[1] = 'o';
@@ -1109,9 +1117,9 @@ void NDS_ApplyFirmwareSettingsWithConfig(NDSFirmwareData *outFirmware, const Fir
 		wifiAP2.configureMode = 0xFF;
 	}
 	
-	if ( ((*(u32 *)inConfig.ipv4Address_AP3 != 0) && (*(u32 *)inConfig.ipv4Gateway_AP3 != 0) && (inConfig.subnetMask_AP3 != 0)) ||
-		  (*(u32 *)inConfig.ipv4PrimaryDNS_AP3 != 0) ||
-		  (*(u32 *)inConfig.ipv4SecondaryDNS_AP3 != 0) )
+	if ( (firmwareIPv4Present(inConfig.ipv4Address_AP3) && firmwareIPv4Present(inConfig.ipv4Gateway_AP3) && (inConfig.subnetMask_AP3 != 0)) ||
+		  firmwareIPv4Present(inConfig.ipv4PrimaryDNS_AP3) ||
+		  firmwareIPv4Present(inConfig.ipv4SecondaryDNS_AP3) )
 	{
 		wifiAP3.SSID[0] = 'S';
 		wifiAP3.SSID[1] = 'o';

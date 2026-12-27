@@ -88,12 +88,13 @@ NDS_SLOT1_TYPE slot1_device_type = NDS_SLOT1_RETAIL_AUTO;  //default for fronten
 NDS_SLOT1_TYPE slot1_selected_type = NDS_SLOT1_NONE;
 
 
+static bool slot1_initialized = false;
+
 void slot1_Init()
 {
 	//due to sloppy initialization code in various untestable desmume ports, we might try this more than once
-	static bool initialized = false;
-	if(initialized) return;
-	initialized = true;
+	if(slot1_initialized) return;
+	slot1_initialized = true;
 
 	//construct all devices
 	extern TISlot1InterfaceConstructor construct_Slot1_None;
@@ -117,7 +118,10 @@ void slot1_Shutdown()
 		if(slot1_List[i])
 			slot1_List[i]->shutdown();
 		delete slot1_List[i];
+		slot1_List[i] = NULL;
 	}
+	slot1_device = NULL;
+	slot1_initialized = false;
 }
 
 bool slot1_Connect()

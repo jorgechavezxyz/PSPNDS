@@ -22,14 +22,39 @@ extern unsigned pspnds_prof_3d_us;
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #ifdef PSP
 #include "../frontend/psp/sound.h"
 #include "../frontend/psp/me_audio.h"
+#include "../frontend/psp/me_worker.h"
+#include "psp_offload.h"
+#include "psp_mmu.h"
+#include "op_hist.h"
 extern "C" unsigned int sceKernelGetSystemTimeLow(void);
+extern "C" int sceIoSync(const char *device, unsigned int unk);
+
+static void pspnds_init_mark(const char *step)
+{
+	FILE *f = fopen("pspnds-hwbench.txt", "a");
+	if (!f)
+		f = fopen("ms0:/PSP/GAME/PSPNDS-BENCH/pspnds-hwbench.txt", "a");
+	if (!f)
+		return;
+	fprintf(f, "init=%s free=%u\n", step, (unsigned)pspnds_probe_free_ram());
+	fflush(f);
+	fclose(f);
+	sceIoSync("ms0:", 0);
+}
 #endif
 
 volatile bool execute = false;
+
+#ifdef PSP
+static int s_cfgOffload = -1;
+static int s_cfgArm7 = -1;
+static void pspnds_apply_offload();
+#endif
 
 SoundInterface_struct *SNDCoreList[] = {
 	&SNDDummy,
@@ -104,11 +129,22 @@ bool pspnds_init(const char *romPath, const char *saveDir)
 {
 	s_error[0] = 0;
 	driver = &s_driver;
+#ifdef PSP
+	pspnds_init_mark("begin");
+#endif
 
 	path.init(romPath);
 	path.LoadModulePath();
 	if (saveDir && saveDir[0]) {
-		snprintf(s_saveDir, sizeof(s_saveDir), "%s", saveDir);
+		if (saveDir[0] == '/' || saveDir[0] == '\\') {
+			snprintf(s_saveDir, sizeof(s_saveDir), "%s", saveDir);
+		} else {
+			char cwd[MAX_PATH] = {};
+			if (getcwd(cwd, sizeof(cwd)))
+				snprintf(s_saveDir, sizeof(s_saveDir), "%s/%s", cwd, saveDir);
+			else
+				snprintf(s_saveDir, sizeof(s_saveDir), "%s", saveDir);
+		}
 		size_t n = strlen(s_saveDir);
 		if (n + 1 < sizeof(s_saveDir) && s_saveDir[n - 1] != '/' && s_saveDir[n - 1] != '\\') {
 			s_saveDir[n] = '/';
@@ -136,6 +172,7 @@ bool pspnds_init(const char *romPath, const char *saveDir)
 	}
 #ifdef PSP
 	printf("PSPNDS: free RAM after NDS_Init %u\n", (unsigned)pspnds_probe_free_ram());
+	pspnds_init_mark("nds-init");
 #endif
 
 	slot1_Init();
@@ -145,10 +182,20 @@ bool pspnds_init(const char *romPath, const char *saveDir)
 
 	if (file_exists("pspnds-null3d"))
 		s_3d = false;
+#ifdef PSP
+	op_hist_set_enabled(file_exists("pspnds-hist") ? 1 : 0);
+	pspnds_apply_offload();
+#endif
+#ifdef PSP
+	pspnds_init_mark("softraster-begin");
+#endif
 	if (!s_3d || !GPU->Change3DRendererByID(RENDERID_SOFTRASTERIZER)) {
 		GPU->Change3DRendererByID(RENDERID_NULL);
 		s_3d = false;
 	}
+#ifdef PSP
+	pspnds_init_mark("softraster-end");
+#endif
 	GPU->SetColorFormat(NDSColorFormat_BGR555_Rev);
 	// PSPNDS presents nativeBuffer16. Resolving every frame into the custom
 	// buffer copies both screens without changing the pixels we display.
@@ -158,11 +205,15 @@ bool pspnds_init(const char *romPath, const char *saveDir)
 #ifdef PSP
 	if (SPU_ChangeSoundCore(1, 735 * 4) != 0)
 		SPU_ChangeSoundCore(SNDCORE_DUMMY, 735 * 4);
+	pspnds_init_mark("sound");
 #else
 	SPU_ChangeSoundCore(SNDCORE_DUMMY, 735 * 4);
 #endif
 
 	printf("PSPNDS: loading ROM %s\n", romPath);
+#ifdef PSP
+	pspnds_init_mark("rom-begin");
+#endif
 	int loadResult = NDS_LoadROM(romPath);
 	printf("PSPNDS: NDS_LoadROM -> %d romsize=%u\n", loadResult, gameInfo.romsize);
 	if (loadResult < 0) {
@@ -173,6 +224,7 @@ bool pspnds_init(const char *romPath, const char *saveDir)
 
 #ifdef PSP
 	printf("PSPNDS: free RAM after ROM load %u\n", (unsigned)pspnds_probe_free_ram());
+	pspnds_init_mark("rom-end");
 #endif
 	printf("PSPNDS: save dir module=%s battery=%s\n", path.pathToModule, path.pathToBattery);
 #ifdef PSP
@@ -188,6 +240,7 @@ bool pspnds_init(const char *romPath, const char *saveDir)
 		CommonSettings.use_jit = false;
 		printf("PSPNDS: dynarec fallback to interpreter, free RAM %u\n", (unsigned)pspnds_free_ram());
 	}
+	pspnds_init_mark("jit");
 #endif
 	execute = true;
 	s_inited = true;
@@ -202,6 +255,76 @@ void pspnds_shutdown()
 	NDS_FreeROM();
 	NDS_DeInit();
 	s_inited = false;
+}
+
+#ifdef PSP
+static void pspnds_apply_offload()
+{
+	const bool wantOffload = (s_cfgOffload >= 0)
+		? (s_cfgOffload != 0)
+		: !file_exists("pspnds-serial");
+	if (wantOffload)
+		me_worker_init();
+	psp_offload_set_enabled(wantOffload && me_worker_ready() ? 1 : 0);
+	// ARM7 shares MMU state with ARM9, so keep the interpreter schedule unless
+	// the Media Engine can run it on a second CPU. PPSSPP can force the same
+	// path with pspnds-arm7-parallel.
+	bool arm7Parallel = false;
+	if (s_cfgArm7 >= 0)
+		arm7Parallel = s_cfgArm7 != 0 && psp_offload_ready();
+	else
+		arm7Parallel = wantOffload
+			&& (psp_offload_using_me() || file_exists("pspnds-arm7-parallel"));
+	psp_offload_set_arm7_parallel(arm7Parallel ? 1 : 0);
+	// Media Engine and the main CPU do not share caches. While ARM7 runs on
+	// the ME, both CPUs must see MMU state through the uncached alias.
+	pspnds_mmu_set_uncached(arm7Parallel && psp_offload_using_me() ? 1 : 0);
+	printf("PSPNDS: offload ready=%d me=%d arm7_parallel=%d\n",
+		psp_offload_ready() ? 1 : 0,
+		psp_offload_using_me() ? 1 : 0,
+		psp_offload_arm7_parallel() ? 1 : 0);
+}
+#endif
+
+void pspnds_configure_offload(int enableOffload, int arm7Parallel)
+{
+#ifdef PSP
+	s_cfgOffload = enableOffload;
+	s_cfgArm7 = arm7Parallel;
+#else
+	(void)enableOffload;
+	(void)arm7Parallel;
+#endif
+}
+
+bool pspnds_reconfigure(int enableOffload, int arm7Parallel, int enable3d)
+{
+	if (!s_inited)
+		return false;
+	// SoftRasterizer is built for the current offload mode. Close it before
+	// that mode changes, then construct the next renderer.
+	if (GPU)
+		GPU->Change3DRendererByID(RENDERID_NULL);
+	pspnds_configure_offload(enableOffload, arm7Parallel);
+#ifdef PSP
+	pspnds_apply_offload();
+#endif
+	pspnds_set_3d_enabled(enable3d != 0);
+	NDS_Reset();
+	pspnds_set_cpu_jit(s_jit);
+	execute = true;
+	return true;
+}
+
+const char *pspnds_worker_backend_name()
+{
+#ifdef PSP
+	if (!psp_offload_enabled() || !me_worker_ready())
+		return "serial";
+	return me_worker_backend_name();
+#else
+	return "serial";
+#endif
 }
 
 bool pspnds_run_frame(const PspNdsPad &pad)

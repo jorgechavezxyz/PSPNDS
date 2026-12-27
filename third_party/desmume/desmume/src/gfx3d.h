@@ -137,6 +137,7 @@ enum PolygonShadingMode
 void gfx3d_init();
 void gfx3d_deinit();
 void gfx3d_reset();
+void gfx3d_rebind_mmu();
 
 typedef union
 {

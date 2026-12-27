@@ -47,7 +47,8 @@ u32 Slot1Comp_Rom::read()
 			//address &= gameInfo.mask; //sanity check 
 			u32 secureAreaAddress = (this->_address - 0x4000);
 			secureAreaAddress &= 0x3FFF; //memory safe sanity test
-			u32 ret = LE_TO_LOCAL_32(*(u32*)(gameInfo.secureArea + secureAreaAddress));
+			const u8 *secureWord = gameInfo.secureArea + secureAreaAddress;
+			u32 ret = LE_TO_LOCAL_32((u32)secureWord[0] | ((u32)secureWord[1] << 8) | ((u32)secureWord[2] << 16) | ((u32)secureWord[3] << 24));
 			this->_address = (this->_address&~0xFFF) + ((this->_address+4)&0xFFF);
 			return ret;
 		}

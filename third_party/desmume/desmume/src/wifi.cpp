@@ -39,6 +39,7 @@
 #define PCAP_DEVICE_NAME description
 #else
 #include <stddef.h>
+#include <stdint.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,6 +57,68 @@
 
 #define BASEPORT 7000
 #define PACKET_SIZE 65535
+
+static inline u16 pspnds_wifi_read16(const void *p)
+{
+	const u8 *b = (const u8 *)p;
+#ifdef PSP
+	if ((((uintptr_t)b) & 1u) == 0)
+		return *(const u16 *)b;
+	return (u16)(b[0] | (b[1] << 8));
+#else
+	return *(const u16 *)b;
+#endif
+}
+
+static inline void pspnds_wifi_write16(void *p, u16 val)
+{
+	u8 *b = (u8 *)p;
+#ifdef PSP
+	if ((((uintptr_t)b) & 1u) == 0) {
+		*(u16 *)b = val;
+		return;
+	}
+	b[0] = (u8)val;
+	b[1] = (u8)(val >> 8);
+#else
+	*(u16 *)b = val;
+#endif
+}
+
+static inline u32 pspnds_wifi_read32(const void *p)
+{
+	const u8 *b = (const u8 *)p;
+#ifdef PSP
+	if ((((uintptr_t)b) & 3u) == 0)
+		return *(const u32 *)b;
+	return (u32)b[0] | ((u32)b[1] << 8) | ((u32)b[2] << 16) | ((u32)b[3] << 24);
+#else
+	return *(const u32 *)b;
+#endif
+}
+
+static inline void pspnds_wifi_write32(void *p, u32 val)
+{
+	u8 *b = (u8 *)p;
+#ifdef PSP
+	if ((((uintptr_t)b) & 3u) == 0) {
+		*(u32 *)b = val;
+		return;
+	}
+	b[0] = (u8)val;
+	b[1] = (u8)(val >> 8);
+	b[2] = (u8)(val >> 16);
+	b[3] = (u8)(val >> 24);
+#else
+	*(u32 *)b = val;
+#endif
+}
+
+static inline void pspnds_wifi_write64(void *p, u64 val)
+{
+	pspnds_wifi_write32(p, (u32)val);
+	pspnds_wifi_write32((u8 *)p + 4, (u32)(val >> 32));
+}
 
 // Some platforms need HAVE_REMOTE to work with libpcap, but
 // Apple platforms are not among them.
@@ -813,7 +876,7 @@ static void WIFI_TXStart(const WifiTXLocIndex txSlotIndex, IOREG_W_TXBUF_LOCATIO
 
 		// Calculate and set FCS
 		u32 crc32 = WIFI_calcCRC32(&wifi.RAM[byteAddress + sizeof(TXPacketHeader)], txHeader.length - 4);
-		*(u32*)&wifi.RAM[byteAddress + sizeof(TXPacketHeader) + txHeader.length - 4] = crc32;
+		pspnds_wifi_write32(&wifi.RAM[byteAddress + sizeof(TXPacketHeader) + txHeader.length - 4], crc32);
 
 		WIFI_triggerIRQ(WifiIRQ07_TXStart);
 
@@ -885,7 +948,7 @@ static void WIFI_TXStart(const WifiTXLocIndex txSlotIndex, IOREG_W_TXBUF_LOCATIO
 		else if(txSlotIndex == WifiTXLocIndex_BEACON)
 		{
 			// Set timestamp
-			*(u64*)&wifi.RAM[byteAddress + sizeof(TXPacketHeader) + sizeof(WifiMgmtFrameHeader)] = io.US_COUNT;
+			pspnds_wifi_write64(&wifi.RAM[byteAddress + sizeof(TXPacketHeader) + sizeof(WifiMgmtFrameHeader)], io.US_COUNT);
 
 			wifiHandler->CommSendPacket(txHeader, &wifi.RAM[byteAddress + sizeof(TXPacketHeader)]);
 
@@ -922,7 +985,7 @@ void WIFI_write16(u32 address, u16 val)
 	if((page >= 0x4000) && (page < 0x6000))
 	{
 		/* access to the circular buffer */
-		*(u16*)&wifi.RAM[address & 0x1FFE] = val;
+		pspnds_wifi_write16(&wifi.RAM[address & 0x1FFE], val);
 		return;
 	}
 
@@ -1280,7 +1343,7 @@ void WIFI_write16(u32 address, u16 val)
 			{
 				/* set value into the circ buffer, and move cursor to the next hword on action */
 				//printf("wifi: circbuf fifo write at %04X, %04X (action=%i)\n", (wifiMac.CircBufWriteAddress & 0x1FFF), val, action);
-				*(u16*)&wifi.RAM[io.TXBUF_WR_ADDR.HalfwordAddress << 1] = val;
+				pspnds_wifi_write16(&wifi.RAM[io.TXBUF_WR_ADDR.HalfwordAddress << 1], val);
 				if(action)
 				{
 					/* move to next hword */
@@ -2321,7 +2384,7 @@ u16 WIFI_read16(u32 address)
 	// 0x4000 - 0x5FFF: wifi RAM
 	if((page >= 0x4000) && (page < 0x6000))
 	{
-		return *(u16*)&wifi.RAM[address & 0x1FFE];
+		return pspnds_wifi_read16(&wifi.RAM[address & 0x1FFE]);
 	}
 
 	// anything else: I/O ports
@@ -2459,7 +2522,7 @@ u16 WIFI_read16(u32 address)
 						}
 					}
 
-					io.RXBUF_RD_DATA = *(u16*)&wifi.RAM[io.RXBUF_RD_ADDR.HalfwordAddress << 1];
+					io.RXBUF_RD_DATA = pspnds_wifi_read16(&wifi.RAM[io.RXBUF_RD_ADDR.HalfwordAddress << 1]);
 
 					if(io.RXBUF_COUNT.Count > 0)
 					{
@@ -3842,7 +3905,7 @@ void WifiHandler::_RXWriteOneHalfword(u16 val)
 	WifiData& wifi = this->_wifi;
 	WIFI_IOREG_MAP& io = wifi.io;
 
-	*(u16*)&wifi.RAM[io.RXBUF_WRCSR.HalfwordAddress << 1] = val;
+	pspnds_wifi_write16(&wifi.RAM[io.RXBUF_WRCSR.HalfwordAddress << 1], val);
 	io.RXBUF_WRCSR.HalfwordAddress++;
 
 	// wrap around
@@ -4879,7 +4942,7 @@ void WifiHandler::_CopyFromRXQueue()
 		// Copy the RX packet data into WiFi RAM over time.
 		if((this->_rxCurrentQueuedPacketPosition == 0) || (this->_rxCurrentPacket.latencyCount >= RX_LATENCY_LIMIT))
 		{
-			this->_RXWriteOneHalfword(*(u16*)&this->_rxCurrentPacket.rawFrameData[this->_rxCurrentQueuedPacketPosition]);
+			this->_RXWriteOneHalfword(pspnds_wifi_read16(&this->_rxCurrentPacket.rawFrameData[this->_rxCurrentQueuedPacketPosition]));
 			this->_rxCurrentQueuedPacketPosition += 2;
 			this->_rxCurrentPacket.latencyCount = 0;
 		}
@@ -4889,7 +4952,7 @@ void WifiHandler::_CopyFromRXQueue()
 		// Copy the entire RX packet data into WiFi RAM immediately.
 		while(this->_rxCurrentQueuedPacketPosition < totalPacketLength)
 		{
-			this->_RXWriteOneHalfword(*(u16*)&this->_rxCurrentPacket.rawFrameData[this->_rxCurrentQueuedPacketPosition]);
+			this->_RXWriteOneHalfword(pspnds_wifi_read16(&this->_rxCurrentPacket.rawFrameData[this->_rxCurrentQueuedPacketPosition]));
 			this->_rxCurrentQueuedPacketPosition += 2;
 		}
 	}

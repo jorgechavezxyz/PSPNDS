@@ -38,6 +38,9 @@
 #ifdef HAVE_JIT
 #include "arm_jit.h"
 #endif
+#ifdef PSP
+#include "op_hist.h"
+#endif
 
 template<u32> static u32 armcpu_prefetch();
 
@@ -146,6 +149,7 @@ int armcpu_new( armcpu_t *armcpu, u32 id)
 	armcpu->post_ex_fn = NULL;
 	armcpu->post_ex_fn_data = NULL;
 	
+	delete armcpu->breakPoints;
 	armcpu->breakPoints = new std::vector<u32>;
 	
 	armcpu_init(armcpu, 0);
@@ -686,6 +690,9 @@ u32 armcpu_exec()
 			#ifdef DEVELOPER
 			DEBUG_statistics.instructionHits[PROCNUM].arm[INSTRUCTION_INDEX(ARMPROC.instruction)]++;
 			#endif
+#ifdef PSP
+			op_hist_arm(PROCNUM, ARMPROC.instruction);
+#endif
 			cExecute = arm_instructions_set[PROCNUM][INSTRUCTION_INDEX(ARMPROC.instruction)](ARMPROC.instruction);
 		}
 		else
@@ -710,6 +717,9 @@ u32 armcpu_exec()
 	#ifdef DEVELOPER
 	DEBUG_statistics.instructionHits[PROCNUM].thumb[ARMPROC.instruction>>6]++;
 	#endif
+#ifdef PSP
+	op_hist_thumb(PROCNUM, ARMPROC.instruction);
+#endif
 	cExecute = thumb_instructions_set[PROCNUM][ARMPROC.instruction>>6](ARMPROC.instruction);
 
 #ifdef GDB_STUB
@@ -743,7 +753,13 @@ u32 armcpu_exec()
 	{
 		ARMPROC.instruct_adr &= ARMPROC.CPSR.bits.T?0xFFFFFFFE:0xFFFFFFFC;
 		ArmOpCompiled f = (ArmOpCompiled)JIT_COMPILED_FUNC(ARMPROC.instruct_adr, PROCNUM);
-		return f ? f() : arm_jit_compile<PROCNUM>();
+		if (!f)
+			return arm_jit_compile<PROCNUM>();
+#ifdef PSP
+		if (arm_jit_is_native((uintptr_t)f))
+			return arm_jit_call_native(f);
+#endif
+		return f();
 	}
 
 	return armcpu_exec<PROCNUM>();

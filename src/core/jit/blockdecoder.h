@@ -214,6 +214,9 @@ class block{
         bool emitThumbBlock();
 
         template<int PROCNUM>
+        void emitBudgetedBlock(bool thumb_block);
+
+        template<int PROCNUM>
         void emitArmBranch();    
 
         void optimize_basicblock();

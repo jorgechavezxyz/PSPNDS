@@ -1,4 +1,7 @@
 #include "blockdecoder.h"
+#include "jit_cycles.h"
+
+extern "C" int arm_jit_block_continue(u32 cycles);
 
 #include "mips_code_emiter.h"
 #include "psp_emit.h"
@@ -38,6 +41,7 @@ std::function<void(psp_gpr_t psp_reg, opcode &op)> arm_preop[] = {
     [] (psp_gpr_t psp_reg, opcode& op) -> void {    //PRE_OP_LSL_REG
         //printf("PRE_OP_LSL_IMM %d \n", op.imm);
         loadReg(psp_t0, op.rs2>>8);
+        emit_andi(psp_t0, psp_t0, 0xFF);
         emit_sltiu(psp_t1,psp_t0, 32);        
         loadReg(psp_reg, op.rs2&0xff);
         emit_sllv(psp_reg, psp_reg, psp_t0);
@@ -57,6 +61,7 @@ std::function<void(psp_gpr_t psp_reg, opcode &op)> arm_preop[] = {
     [] (psp_gpr_t psp_reg, opcode& op) -> void {   //PRE_OP_LSR_REG
         //printf("PRE_OP_LSR_IMM %d \n", op.imm);
         loadReg(psp_t0, op.rs2>>8);
+        emit_andi(psp_t0, psp_t0, 0xFF);
         emit_sltiu(psp_t1,psp_t0, 32);        
         loadReg(psp_reg, op.rs2&0xff);
         emit_srlv(psp_reg, psp_reg, psp_t0);
@@ -427,22 +432,6 @@ static void emit_logic_carry(opcode &op, bool inverted_imm)
 }
 
 template<int PROCNUM>
-static void FASTCALL debug_ands_imm(u32 rn, u32 imm, u32 rdval, u32 rotate)
-{
-	armcpu_t *cpu = PROCNUM ? &NDS_ARM7 : &NDS_ARM9;
-	u32 expect = rn & imm;
-	u32 flags = cpu->CPSR.val >> 28;
-	u32 got_c = (flags >> 1) & 1;
-	u32 expect_c = rotate ? (imm >> 31) : got_c;
-	static int bad = 0;
-	if ((rdval != expect || ((flags >> 3) & 1) != (expect >> 31) || ((flags >> 2) & 1) != (expect == 0) || (rotate && got_c != expect_c)) && bad < 16) {
-		printf("PSPNDS: ands-bad proc=%d rn=%08x imm=%08x rot=%u rd=%08x expect=%08x cpsr=%08x C=%u expectC=%u pc=%08x\n",
-			PROCNUM, rn, imm, rotate, rdval, expect, cpu->CPSR.val, got_c, expect_c, cpu->instruct_adr);
-		bad++;
-	}
-}
-
-template<int PROCNUM>
 static u32 FASTCALL thumb_read32_aligned(u32 addr)
 {
 	return _MMU_read32<PROCNUM>(addr & 0xFFFFFFFC);
@@ -476,6 +465,204 @@ template<int PROCNUM>
 static void FASTCALL thumb_write8(u32 addr, u32 value)
 {
 	_MMU_write08<PROCNUM>(addr, (u8)value);
+}
+
+static u32 emit_fwd_bne(psp_gpr_t rs, psp_gpr_t rt)
+{
+	u32 site = emit_getPointAdr();
+	emit_bne(rs, rt, emit_getCurrAdr() + 8);
+	emit_nop();
+	return site;
+}
+
+static u32 emit_fwd_beq(psp_gpr_t rs, psp_gpr_t rt)
+{
+	u32 site = emit_getPointAdr();
+	emit_beq(rs, rt, emit_getCurrAdr() + 8);
+	emit_nop();
+	return site;
+}
+
+static void emit_patch_branch(u32 site, u32 target)
+{
+	psp_insn_t insn;
+	insn.word = *(u32 *)&CodeCache[site];
+	insn.itype.imm = (u16)(((target - (((u32)&CodeCache[site]) + 4)) >> 2));
+	insert_instruction2(insn, site);
+}
+
+static void emit_b_fwd_patch(u32 site)
+{
+	emit_patch_branch(site, emit_getCurrAdr());
+}
+
+// Address is in a0. On a DTCM or main-RAM hit, leave the host pointer in t1.
+// Misses branch to the collected slow sites.
+template<int PROCNUM>
+static void emit_map_data_ptr(u32 mask, u32 *slow, int &nslow, u32 *dtcm, int &ndtcm)
+{
+	if (PROCNUM == 0) {
+		emit_li(psp_t0, (u32)&MMU.DTCMRegion, 2);
+		emit_lw(psp_t1, psp_t0, 0);
+		emit_li(psp_t0, 0xFFFFC000, 2);
+		emit_and(psp_t0, psp_a0, psp_t0);
+		dtcm[ndtcm++] = emit_fwd_beq(psp_t0, psp_t1);
+	}
+
+	emit_srl(psp_t0, psp_a0, 24);
+	emit_andi(psp_t0, psp_t0, 0x0F);
+	emit_li(psp_t1, 2);
+	slow[nslow++] = emit_fwd_bne(psp_t0, psp_t1);
+
+	emit_li(psp_t0, mask, 2);
+	emit_and(psp_t0, psp_a0, psp_t0);
+	u32 main_lo = emit_lua(psp_t1, (u32)MMU.MAIN_MEM);
+	emit_addu(psp_t1, psp_t1, psp_t0);
+	if (main_lo)
+		emit_addiu(psp_t1, psp_t1, main_lo);
+}
+
+template<int PROCNUM>
+static void emit_map_dtcm_ptr(u32 mask)
+{
+	emit_li(psp_t0, mask);
+	emit_and(psp_t0, psp_a0, psp_t0);
+	u32 dtcm_lo = emit_lua(psp_t1, (u32)MMU.ARM9_DTCM);
+	emit_addu(psp_t1, psp_t1, psp_t0);
+	if (dtcm_lo)
+		emit_addiu(psp_t1, psp_t1, dtcm_lo);
+}
+
+static void emit_invalidate_main(u32 mask, int words)
+{
+	emit_li(psp_t0, mask, 2);
+	emit_and(psp_t0, psp_a0, psp_t0);
+	emit_srl(psp_t0, psp_t0, 1);
+	emit_sll(psp_t0, psp_t0, 2);
+	u32 jit_lo = emit_lua(psp_v0, (u32)JIT.MAIN_MEM);
+	emit_addu(psp_v0, psp_v0, psp_t0);
+	if (jit_lo)
+		emit_addiu(psp_v0, psp_v0, jit_lo);
+	emit_lw(psp_t0, psp_v0, 0);
+	u32 skip0 = emit_fwd_beq(psp_t0, psp_zero);
+	emit_sw(psp_zero, psp_v0, 0);
+	emit_b_fwd_patch(skip0);
+	if (words > 1) {
+		emit_lw(psp_t0, psp_v0, 4);
+		u32 skip1 = emit_fwd_beq(psp_t0, psp_zero);
+		emit_sw(psp_zero, psp_v0, 4);
+		emit_b_fwd_patch(skip1);
+	}
+}
+
+static void emit_rotate_loaded32()
+{
+	emit_andi(psp_t0, psp_a0, 3);
+	u32 aligned = emit_fwd_beq(psp_t0, psp_zero);
+	emit_sll(psp_t0, psp_t0, 3);
+	emit_move(psp_t1, psp_v0);
+	emit_srlv(psp_v0, psp_v0, psp_t0);
+	emit_li(psp_a3, 32);
+	emit_subu(psp_a3, psp_a3, psp_t0);
+	emit_sllv(psp_t1, psp_t1, psp_a3);
+	emit_or(psp_v0, psp_v0, psp_t1);
+	emit_b_fwd_patch(aligned);
+}
+
+template<int PROCNUM, typename SlowFn>
+static void emit_jit_read(int size, bool rotate, SlowFn slow_fn)
+{
+	u32 slow[6];
+	u32 done[4];
+	u32 dtcm[2];
+	int nslow = 0, ndone = 0, ndtcm = 0;
+	u32 mask = size == 4 ? 0x3FFC : size == 2 ? 0x3FFE : 0x3FFF;
+	u32 main_mask = size == 4 ? _MMU_MAIN_MEM_MASK32 : size == 2 ? _MMU_MAIN_MEM_MASK16 : _MMU_MAIN_MEM_MASK;
+
+	emit_map_data_ptr<PROCNUM>(main_mask, slow, nslow, dtcm, ndtcm);
+	if (size == 4)
+		emit_lw(psp_v0, psp_t1, 0);
+	else if (size == 2)
+		emit_lhu(psp_v0, psp_t1, 0);
+	else
+		emit_lbu(psp_v0, psp_t1, 0);
+	if (rotate)
+		emit_rotate_loaded32();
+	done[ndone++] = emit_fwd_beq(psp_zero, psp_zero);
+
+	if (PROCNUM == 0) {
+		for (int i = 0; i < ndtcm; i++)
+			emit_b_fwd_patch(dtcm[i]);
+		emit_map_dtcm_ptr<PROCNUM>(mask);
+		if (size == 4)
+			emit_lw(psp_v0, psp_t1, 0);
+		else if (size == 2)
+			emit_lhu(psp_v0, psp_t1, 0);
+		else
+			emit_lbu(psp_v0, psp_t1, 0);
+		if (rotate)
+			emit_rotate_loaded32();
+		done[ndone++] = emit_fwd_beq(psp_zero, psp_zero);
+	}
+
+	for (int i = 0; i < nslow; i++)
+		emit_b_fwd_patch(slow[i]);
+	emit_jal(slow_fn);
+	emit_nop();
+	emit_li(psp_k0, (u32)&ARMPROC, 2);
+
+	for (int i = 0; i < ndone; i++)
+		emit_b_fwd_patch(done[i]);
+}
+
+template<int PROCNUM, typename SlowFn>
+static void emit_jit_write(int size, SlowFn slow_fn)
+{
+	u32 slow[6];
+	u32 done[4];
+	u32 dtcm[2];
+	int nslow = 0, ndone = 0, ndtcm = 0;
+	u32 mask = size == 4 ? 0x3FFC : size == 2 ? 0x3FFE : 0x3FFF;
+	u32 main_mask = size == 4 ? _MMU_MAIN_MEM_MASK32 : size == 2 ? _MMU_MAIN_MEM_MASK16 : _MMU_MAIN_MEM_MASK;
+
+	emit_map_data_ptr<PROCNUM>(main_mask, slow, nslow, dtcm, ndtcm);
+	if (size == 4)
+		emit_sw(psp_a1, psp_t1, 0);
+	else if (size == 2)
+		emit_sh(psp_a1, psp_t1, 0);
+	else
+		emit_sb(psp_a1, psp_t1, 0);
+	emit_invalidate_main(main_mask, size == 4 ? 2 : 1);
+	done[ndone++] = emit_fwd_beq(psp_zero, psp_zero);
+
+	if (PROCNUM == 0) {
+		for (int i = 0; i < ndtcm; i++)
+			emit_b_fwd_patch(dtcm[i]);
+		emit_map_dtcm_ptr<PROCNUM>(mask);
+		if (size == 4)
+			emit_sw(psp_a1, psp_t1, 0);
+		else if (size == 2)
+			emit_sh(psp_a1, psp_t1, 0);
+		else
+			emit_sb(psp_a1, psp_t1, 0);
+		done[ndone++] = emit_fwd_beq(psp_zero, psp_zero);
+	}
+
+	for (int i = 0; i < nslow; i++)
+		emit_b_fwd_patch(slow[i]);
+	if (size == 4) {
+		emit_li(psp_t0, 0xFFFFFFFC, 2);
+		emit_and(psp_a0, psp_a0, psp_t0);
+	} else if (size == 2) {
+		emit_li(psp_t0, 0xFFFFFFFE, 2);
+		emit_and(psp_a0, psp_a0, psp_t0);
+	}
+	emit_jal(slow_fn);
+	emit_nop();
+	emit_li(psp_k0, (u32)&ARMPROC, 2);
+
+	for (int i = 0; i < ndone; i++)
+		emit_b_fwd_patch(done[i]);
 }
 
 template<int PROCNUM>
@@ -672,9 +859,11 @@ void emitARMOP(opcode& op){
                 arm_add<false, false>(op);
             
             if (op._op == OP_ADD_S){
+                if (op.preOpType == PRE_OP_IMM)
+                    emit_li(psp_a1, op.imm);
                 uint32_t optmizeDelaySlot = emit_SlideDelay();
-                emit_jal(set_op_logic_flags);
-                emit_Write32(optmizeDelaySlot);                   
+                emit_jal(set_add_flags);
+                emit_Write32(optmizeDelaySlot);
             }
         break;
         case OP_SUB:
@@ -759,9 +948,13 @@ void emitARMOP(opcode& op){
                 else {
                     if (op.preOpType == PRE_OP_REG_OFF){
                         loadReg(psp_a3, op.rs2);
+                        if (op.imm)
+                            emit_sll(psp_a3, psp_a3, op.imm);
                         emit_addu(psp_a0, psp_a0, psp_a3);
                     }else if (op.preOpType == PRE_OP_REG_OFF_M){
                         loadReg(psp_a3, op.rs2);
+                        if (op.imm)
+                            emit_sll(psp_a3, psp_a3, op.imm);
                         emit_subu(psp_a0, psp_a0, psp_a3);
                     }else if (op.preOpType == PRE_OP_PRE_P)   {
                         emit_addiu(psp_a0, psp_a0, op.imm);
@@ -785,30 +978,11 @@ void emitARMOP(opcode& op){
            }
 
             if (op._op == OP_STR) {
-                /*if (op.extra_flags & EXTFL_DIRECTMEMACCESS){
-                        emit_ext(psp_t0, psp_a0, 21, 2);
-                        emit_sll(psp_t0, psp_t0, 1);
-                        u32 off = emit_lua(psp_t1, (u32)MMU.MAIN_MEM);
-                        emit_addu(psp_t0, psp_t1, psp_t0);
-                        emit_sw(psp_a1, psp_t0, off);
-                }else*/{
-                    emit_jal(_MMU_write32<PROCNUM>); 
-                    emit_ins(psp_a0, psp_zero, 1, 0);
-                }
+                emit_jit_write<PROCNUM>(4, _MMU_write32<PROCNUM>);
             }else if (op._op == OP_STRH) {
-                /*if (op.extra_flags & EXTFL_DIRECTMEMACCESS){
-                        emit_ext(psp_t0, psp_a0, 21, 1);
-                        emit_sll(psp_t0, psp_t0, 1);
-                        u32 off = emit_lua(psp_t1, (u32)MMU.MAIN_MEM);
-                        emit_addu(psp_t0, psp_t1, psp_t0);
-                        emit_sh(psp_a1, psp_t0, off);
-                }else*/{
-                    emit_jal(_MMU_write16<PROCNUM>); 
-                    emit_ins(psp_a0, psp_zero, 0, 0);
-                }
+                emit_jit_write<PROCNUM>(2, _MMU_write16<PROCNUM>);
             }else{
-                emit_jal(thumb_write8<PROCNUM>);
-                emit_nop();
+                emit_jit_write<PROCNUM>(1, thumb_write8<PROCNUM>);
             }
 
            break;
@@ -831,9 +1005,13 @@ void emitARMOP(opcode& op){
                 else {
                     if (op.preOpType == PRE_OP_REG_OFF){
                         loadReg(psp_a3, op.rs2);
+                        if (op.imm)
+                            emit_sll(psp_a3, psp_a3, op.imm);
                         emit_addu(psp_a0, psp_a0, psp_a3);
                     }else if (op.preOpType == PRE_OP_REG_OFF_M){
                         loadReg(psp_a3, op.rs2);
+                        if (op.imm)
+                            emit_sll(psp_a3, psp_a3, op.imm);
                         emit_subu(psp_a0, psp_a0, psp_a3);
                     }else if (op.preOpType == PRE_OP_PRE_P)   {
                         emit_addiu(psp_a0, psp_a0, op.imm);
@@ -857,32 +1035,11 @@ void emitARMOP(opcode& op){
            }
 
             if (op._op == OP_LDR) {
-
-                /*if (op.extra_flags & EXTFL_DIRECTMEMACCESS){
-                        emit_ext(psp_t0, psp_a0, 21, 2);
-                        emit_sll(psp_t0, psp_t0, 2);
-                        u32 off = emit_lua(psp_t1, (u32)MMU.MAIN_MEM);
-                        emit_addu(psp_t0, psp_t1, psp_t0);
-                        emit_lw(psp_v0, psp_t0, off);
-                }else*/{
-                    emit_jal(thumb_read32_rot<PROCNUM>);
-                    emit_nop();
-                }
+                emit_jit_read<PROCNUM>(4, true, thumb_read32_rot<PROCNUM>);
             }else if (op._op == OP_LDRH) {
-                /*if (op.extra_flags & EXTFL_DIRECTMEMACCESS){
-                    emit_ext(psp_t0, psp_a0, 21, 1);
-                    emit_sll(psp_t0, psp_t0, 1);
-                    u32 off = emit_lua(psp_t1, (u32)MMU.MAIN_MEM);
-                    emit_addu(psp_t0, psp_t1, psp_t0);
-                    emit_lhu(psp_v0, psp_t0, off);
-                }else*/
-                {
-                    emit_jal(_MMU_read16<PROCNUM>);
-                    emit_ins(psp_a0, psp_zero, 0, 0);
-                }
+                emit_jit_read<PROCNUM>(2, false, thumb_read16<PROCNUM>);
             }else{
-                emit_jal(thumb_read8<PROCNUM>);
-                emit_nop();
+                emit_jit_read<PROCNUM>(1, false, thumb_read8<PROCNUM>);
             }
 
             storeReg(psp_v0, op.rd);
@@ -1274,19 +1431,14 @@ void emitThumbOP(opcode& op){
                 emit_move(psp_a0, rs1);
 
             if (op._op == OP_LDR) {
-                if (op.extra_flags & 128) {
-                    emit_jal(thumb_read32_aligned<PROCNUM>);
-                    emit_nop();
-                } else {
-                    emit_jal(thumb_read32_rot<PROCNUM>);
-                    emit_nop();
-                }
+                if (op.extra_flags & 128)
+                    emit_jit_read<PROCNUM>(4, false, thumb_read32_aligned<PROCNUM>);
+                else
+                    emit_jit_read<PROCNUM>(4, true, thumb_read32_rot<PROCNUM>);
             } else if (op._op == OP_LDRH) {
-                emit_jal(thumb_read16<PROCNUM>);
-                emit_nop();
+                emit_jit_read<PROCNUM>(2, false, thumb_read16<PROCNUM>);
             } else {
-                emit_jal(thumb_read8<PROCNUM>);
-                emit_nop();
+                emit_jit_read<PROCNUM>(1, false, thumb_read8<PROCNUM>);
             }
 
             if (dst == psp_v0)  storeReg(psp_v0, op.rd); else emit_move(dst, psp_v0);
@@ -1315,14 +1467,11 @@ void emitThumbOP(opcode& op){
                 emit_move(psp_a1, valReg);
 
             if (op._op == OP_STR) {
-                emit_jal(thumb_write32<PROCNUM>);
-                emit_nop();
+                emit_jit_write<PROCNUM>(4, thumb_write32<PROCNUM>);
             } else if (op._op == OP_STRH) {
-                emit_jal(thumb_write16<PROCNUM>);
-                emit_nop();
+                emit_jit_write<PROCNUM>(2, thumb_write16<PROCNUM>);
             } else {
-                emit_jal(thumb_write8<PROCNUM>);
-                emit_nop();
+                emit_jit_write<PROCNUM>(1, thumb_write8<PROCNUM>);
             }
 
            break;
@@ -1617,8 +1766,81 @@ void block::emitArmBranch(){
 }
 
 // define the template 
+template<int PROCNUM>
+void block::emitBudgetedBlock(bool thumb_block)
+{
+	const u32 isize = thumb_block ? 2 : 4;
+	uint32_t conditional_label = 0;
+	uint32_t jump_sz = 0;
+	use_flags = thumb_block ? true : uses_flags;
+	flag_loaded = false;
+	u32 stop_sites[16];
+	u32 stop_count = 0;
+
+	for (u32 i = 0; i < opcodes.size(); i++) {
+		opcode op = opcodes[i];
+		u32 opcode_bits = thumb_block ? _MMU_read16<PROCNUM, MMU_AT_CODE>(op.op_pc) : _MMU_read32<PROCNUM, MMU_AT_CODE>(op.op_pc);
+
+		if (i > 0) {
+			emit_lw(psp_at, psp_k0, _instr_adr);
+			emit_li(psp_v0, op.op_pc, 2);
+			stop_sites[stop_count++] = emit_fwd_bne(psp_at, psp_v0);
+		}
+
+		if (arm_jit_cycles_need_live(opcode_bits, thumb_block ? 1 : 0)) {
+			emit_li(psp_a0, PROCNUM, 2);
+			emit_li(psp_a1, opcode_bits, 2);
+			emit_li(psp_a2, op.op_pc, 2);
+			emit_li(psp_a3, thumb_block ? 1 : 0, 2);
+			emit_jal(arm_jit_precharge);
+			emit_nop();
+			emit_li(psp_k0, ((u32)&_ARMPROC), 2);
+		} else {
+			u32 exec = thumb_block ? arm_jit_charge_thumb(PROCNUM, opcode_bits, op.op_pc) : arm_jit_charge_arm(PROCNUM, opcode_bits, op.op_pc);
+			emit_li(psp_at, (u32)&arm_jit_saved_execute[PROCNUM], 2);
+			emit_li(psp_v0, exec, 2);
+			emit_sw(psp_v0, psp_at, 0);
+		}
+
+		emit_li(psp_fp, op.op_pc + isize);
+		emit_sw(psp_fp, psp_k0, _next_instr);
+		emit_addiu(psp_at, psp_fp, isize);
+		emit_sw(psp_at, psp_k0, _R15);
+
+		if (op._op != OP_ITP)
+			load_flags();
+		if (thumb_block)
+			emitThumbOP<PROCNUM>(op);
+		else
+			conditional(emitARMOP<PROCNUM>(op))
+		if (op._op != OP_ITP)
+			store_flags();
+
+		emit_lw(psp_at, psp_k0, _next_instr);
+		emit_sw(psp_at, psp_k0, _instr_adr);
+
+		emit_li(psp_a0, PROCNUM, 2);
+		emit_li(psp_a1, thumb_block ? 1 : 0, 2);
+		emit_jal(arm_jit_postfinish);
+		emit_nop();
+		emit_li(psp_k0, ((u32)&_ARMPROC), 2);
+
+		emit_move(psp_a0, psp_v0);
+		emit_jal(arm_jit_block_continue);
+		emit_nop();
+		emit_li(psp_k0, ((u32)&_ARMPROC), 2);
+		if (i + 1 < opcodes.size())
+			stop_sites[stop_count++] = emit_fwd_beq(psp_v0, psp_zero);
+	}
+
+	for (u32 i = 0; i < stop_count; i++)
+		emit_b_fwd_patch(stop_sites[i]);
+}
+
 template bool block::emitArmBlock<0>();
 template bool block::emitArmBlock<1>();
+template void block::emitBudgetedBlock<0>(bool);
+template void block::emitBudgetedBlock<1>(bool);
 
 template void block::emitArmBranch<0>();
 template void block::emitArmBranch<1>();

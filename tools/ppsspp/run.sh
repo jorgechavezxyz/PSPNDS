@@ -8,4 +8,7 @@ if [[ -f "$ROOT/testdata/homebrew_pattern.nds" ]]; then
   cp "$ROOT/testdata/homebrew_pattern.nds" "$MEMSTICK/PSP/GAME/PSPNDS/ROMS/"
 fi
 echo "Memstick ready at $MEMSTICK"
-echo "Launch: /Applications/PPSSPPSDL.app/Contents/MacOS/PPSSPPSDL --memstick=$MEMSTICK $MEMSTICK/PSP/GAME/PSPNDS/EBOOT.PBP"
+echo "PPSSPP 1.20 does not honor --memstick= (added in PPSSPP 2.0)."
+echo "For 1.20 on macOS, copy into the default stick (~/.config/ppsspp) or set PPSSPP's memstick_dir.txt."
+echo "Disable PSPNDS-BENCH markers (pspnds-bench*) when testing the library UI."
+echo "Launch: /Applications/PPSSPPSDL.app/Contents/MacOS/PPSSPPSDL --windowed $MEMSTICK/PSP/GAME/PSPNDS/EBOOT.PBP"

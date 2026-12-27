@@ -121,7 +121,11 @@ CORE_SRCS := \
 	$(DESMUME)/libretro-common/rthreads/rthreads.c \
 	$(DESMUME)/libretro-common/encodings/encoding_utf.c \
 	src/core/emu.cpp \
+	src/core/hw_mark.cpp \
 	src/core/rom_pager.cpp \
+	src/core/psp_offload.cpp \
+	src/core/psp_mmu.cpp \
+	src/core/op_hist.cpp \
 	src/core/jit/mips_jit.cpp \
 	src/core/compat/soundtouch_cpu.cpp
 
@@ -131,7 +135,7 @@ HOST_FLAGS := -O2 -g -std=c++14 -DLSB_FIRST -DDESMUME_COCOA -I/usr/include $(INC
 HOST_CFLAGS := -O2 -g -DLSB_FIRST $(INCLUDES)
 HOST_OBJS := $(patsubst %,build/host/%.o,$(CORE_SRCS))
 
-.PHONY: all oracle homebrew psp clean compare
+.PHONY: all oracle homebrew psp clean compare hwbench
 
 all: oracle homebrew psp
 
@@ -161,11 +165,11 @@ testdata/homebrew_pattern.nds: tools/make_homebrew_rom.py tools/homebrew/arm9.c 
 
 PSP_CXX := psp-g++
 PSP_CC := psp-gcc
-PSP_FLAGS := -O2 -G0 -std=c++14 -DPSP -DHAVE_JIT -DPSPNDS_USE_ME -DHOST_32 -DLSB_FIRST -D_GNU_SOURCE -ffast-math -fexceptions -fno-rtti -fpermissive -include strings.h -include src/core/jit/jit_compat.h $(INCLUDES) -I$(PSPDEV)/psp/include -I$(PSPDEV)/psp/sdk/include
-PSP_HOT_FLAGS := -O3 -G0 -std=c++14 -DPSP -DHAVE_JIT -DPSPNDS_USE_ME -DHOST_32 -DLSB_FIRST -D_GNU_SOURCE -ffast-math -fexceptions -fno-rtti -fpermissive -include strings.h -include src/core/jit/jit_compat.h $(INCLUDES) -I$(PSPDEV)/psp/include -I$(PSPDEV)/psp/sdk/include
+PSP_FLAGS := -O2 -G0 -std=c++14 -DPSP -DHAVE_JIT -DPSPNDS_USE_ME -DHOST_32 -DLSB_FIRST -D_GNU_SOURCE -ffast-math -fexceptions -fno-rtti -fpermissive -include strings.h -include src/core/jit/jit_compat.h $(INCLUDES) -Isrc/frontend/psp -I$(PSPDEV)/psp/include -I$(PSPDEV)/psp/sdk/include
+PSP_HOT_FLAGS := -O3 -G0 -std=c++14 -DPSP -DHAVE_JIT -DPSPNDS_USE_ME -DHOST_32 -DLSB_FIRST -D_GNU_SOURCE -ffast-math -fexceptions -fno-rtti -fpermissive -include strings.h -include src/core/jit/jit_compat.h $(INCLUDES) -Isrc/frontend/psp -I$(PSPDEV)/psp/include -I$(PSPDEV)/psp/sdk/include
 PSP_CFLAGS := -O2 -G0 -DPSP -DHOST_32 -DLSB_FIRST $(INCLUDES) -I$(PSPDEV)/psp/include -I$(PSPDEV)/psp/sdk/include
-PSP_CORE_SRCS := $(CORE_SRCS) src/core/jit/arm_jit.cpp src/core/jit/blockdecoder.cpp src/core/jit/jit_cycles.cpp src/core/jit/jit_hot.cpp src/core/jit/mips_code_emiter.cpp src/core/compat/pcap_stub.cpp src/frontend/psp/sound.cpp src/frontend/psp/gu_display.cpp src/frontend/psp/vfpu_ops.cpp src/frontend/psp/me_audio.cpp
-PSP_ASM_SRCS := src/core/jit/DisableFPUExceptions.S
+PSP_CORE_SRCS := $(CORE_SRCS) src/core/jit/arm_jit.cpp src/core/jit/blockdecoder.cpp src/core/jit/jit_cycles.cpp src/core/jit/jit_hot.cpp src/core/jit/mips_code_emiter.cpp src/core/compat/pcap_stub.cpp src/frontend/psp/sound.cpp src/frontend/psp/gu_display.cpp src/frontend/psp/vfpu_ops.cpp src/frontend/psp/me_audio.cpp src/frontend/psp/me_worker.cpp src/frontend/psp/rom_browser.cpp src/frontend/psp/ui.cpp
+PSP_ASM_SRCS := src/core/jit/DisableFPUExceptions.S src/core/jit/arm_jit_dispatch.S
 PSP_OBJS := $(patsubst %,build/psp/%.o,$(PSP_CORE_SRCS)) $(patsubst %,build/psp/%.o,$(PSP_ASM_SRCS))
 
 build/psp/%.cpp.o: %.cpp
@@ -212,6 +216,18 @@ build/psp/src/core/jit/jit_hot.cpp.o: src/core/jit/jit_hot.cpp
 	@mkdir -p $(dir $@)
 	$(PSP_CXX) $(PSP_HOT_FLAGS) -c $< -o $@
 
+build/psp/third_party/desmume/desmume/src/armcpu.cpp.o: third_party/desmume/desmume/src/armcpu.cpp
+	@mkdir -p $(dir $@)
+	$(PSP_CXX) $(PSP_HOT_FLAGS) -c $< -o $@
+
+build/psp/src/core/psp_offload.cpp.o: src/core/psp_offload.cpp
+	@mkdir -p $(dir $@)
+	$(PSP_CXX) $(PSP_HOT_FLAGS) -c $< -o $@
+
+build/psp/src/frontend/psp/me_worker.cpp.o: src/frontend/psp/me_worker.cpp
+	@mkdir -p $(dir $@)
+	$(PSP_CXX) $(PSP_HOT_FLAGS) -c $< -o $@
+
 build/psp/%.c.o: %.c
 	@mkdir -p $(dir $@)
 	$(PSP_CC) $(PSP_CFLAGS) -c $< -o $@
@@ -234,6 +250,9 @@ build/psp/EBOOT.PBP: build/psp/pspnds.elf
 
 compare: oracle homebrew
 	./build/pspnds-oracle testdata/homebrew_pattern.nds --frames 30 --out build/oracle-out
+
+hwbench: psp homebrew
+	./tools/psp/pack_hwbench.sh
 
 clean:
 	rm -rf build testdata/homebrew_pattern.nds

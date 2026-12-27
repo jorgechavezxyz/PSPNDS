@@ -36,5 +36,7 @@ void* emit_GetPtr();
 u32   emit_getPointAdr();
 u32   emit_getCurrAdr();
 u32   GetFreeSpace();
+extern u8 CodeCache[];
+enum { ARM_JIT_CODE_SIZE = 2 * 1024 * 1024 };
 
 #endif

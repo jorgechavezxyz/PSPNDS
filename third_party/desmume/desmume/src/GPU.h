@@ -1612,6 +1612,7 @@ public:
 	virtual void AllocateWorkingBuffers(NDSColorFormat requestedColorFormat, size_t w, size_t h);
 	
 	void REG_DISPx_pack_test();
+	void RebindMMU();
 };
 
 class GPUEngineA : public GPUEngineBase
@@ -1694,6 +1695,7 @@ public:
 	void LastLineProcess();
 	
 	virtual void Reset();
+	void RebindMMU();
 	void ResetCaptureLineStates(const size_t blockID);
 	
 	template<NDSColorFormat OUTPUTFORMAT> void RenderLine(const size_t l);
@@ -1892,6 +1894,7 @@ public:
 	
 	GPUEngineA* GetEngineMain();
 	GPUEngineB* GetEngineSub();
+	void RebindMMU();
 	NDSDisplay* GetDisplayMain();
 	NDSDisplay* GetDisplayTouch();
 	
@@ -2002,6 +2005,8 @@ public:
 };
 
 extern GPUSubsystem *GPU;
+#ifndef PSP
 extern MMU_struct MMU;
+#endif
 
 #endif

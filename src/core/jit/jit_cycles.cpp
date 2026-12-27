@@ -122,6 +122,44 @@ static u32 arm_block_cycles(u32 opcode, u32 pc)
 	return MMU_aluMemCycles<PROCNUM>(load ? 2 : 1, c);
 }
 
+static int arm_is_half_or_signed(u32 opcode)
+{
+	if (opcode & (1u << 25))
+		return 0;
+	if ((opcode & 0x90) != 0x90)
+		return 0;
+	return ((opcode >> 5) & 3) != 0;
+}
+
+template<int PROCNUM>
+static u32 arm_half_cycles(u32 opcode, u32 pc)
+{
+	u32 rn = (opcode >> 16) & 0xF;
+	u32 rd = (opcode >> 12) & 0xF;
+	bool imm = opcode & (1u << 22);
+	bool pre = opcode & (1u << 24);
+	bool up = opcode & (1u << 23);
+	bool writeback = opcode & (1u << 21);
+	bool load = opcode & (1u << 20);
+	u32 sh = (opcode >> 5) & 3;
+	u32 base = reg_pc(PROCNUM, rn, pc, 0);
+	u32 offset = imm ? (((opcode >> 4) & 0xF0) | (opcode & 0xF)) : reg_pc(PROCNUM, opcode & 0xF, pc, 0);
+	u32 adr = base;
+	if (pre)
+		adr = up ? base + offset : base - offset;
+	else if (writeback)
+		adr = base;
+	u32 alu = load ? ((rd == 15) ? 5 : 3) : 2;
+	if (sh == 2) {
+		if (load)
+			return MMU_aluMemAccessCycles<PROCNUM, 8, MMU_AD_READ>(alu, adr);
+		return MMU_aluMemAccessCycles<PROCNUM, 8, MMU_AD_WRITE>(alu, adr);
+	}
+	if (load)
+		return MMU_aluMemAccessCycles<PROCNUM, 16, MMU_AD_READ>(alu, adr);
+	return MMU_aluMemAccessCycles<PROCNUM, 16, MMU_AD_WRITE>(alu, adr);
+}
+
 template<int PROCNUM>
 static u32 charge_arm(u32 opcode, u32 pc)
 {
@@ -144,6 +182,8 @@ static u32 charge_arm(u32 opcode, u32 pc)
 			if (v == 0 || v == 0xFF) return c + 3;
 			return c + 4;
 		}
+		if (arm_is_half_or_signed(opcode))
+			return arm_half_cycles<PROCNUM>(opcode, pc);
 		if (op >= 0x8 && op <= 0xB && !(opcode & (1u << 20)))
 			return 0xFFFFFFFFu;
 		u32 cycles = arm_shift_cycles(opcode);
@@ -358,7 +398,7 @@ bool arm_jit_cycles_need_live(u32 opcode, u32 thumb)
 		return true;
 	u32 kind = (opcode >> 25) & 7;
 	if (kind <= 1)
-		return (opcode & 0x0FE000F0) == 0x00000090;
+		return ((opcode & 0x0FE000F0) == 0x00000090) || arm_is_half_or_signed(opcode);
 	if (kind == 5)
 		return false;
 	return true;
@@ -402,7 +442,7 @@ bool arm_jit_native_supported_arm(u32 opcode)
 		if ((opcode & 0x0FE000F0) == 0x00000090)
 			return true;
 		if (!(opcode & (1u << 25)) && (opcode & 0x90) == 0x90)
-			return false;
+			return ((opcode >> 5) & 3) != 0;
 		if ((opcode & 0x0FBF0FFF) == 0x010F0000)
 			return false;
 		if ((opcode & 0x0FB0FFF0) == 0x0120F000)

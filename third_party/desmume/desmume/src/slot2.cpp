@@ -40,12 +40,13 @@ NDS_SLOT2_TYPE slot2_device_type = NDS_SLOT2_AUTO;
 NDS_SLOT2_TYPE slot2_selected_type = NDS_SLOT2_NONE;
 
 
+static bool slot2_initialized = false;
+
 void slot2_Init()
 {
 	//due to sloppy initialization code in various untestable desmume ports, we might try this more than once
-	static bool initialized = false;
-	if(initialized) return;
-	initialized = true;
+	if(slot2_initialized) return;
+	slot2_initialized = true;
 
 	//construct all devices
 	extern TISlot2InterfaceConstructor construct_Slot2_None;
@@ -83,6 +84,8 @@ void slot2_Shutdown()
 		delete slot2_List[i];
 		slot2_List[i] = NULL;
 	}
+	slot2_device = NULL;
+	slot2_initialized = false;
 }
 
 bool slot2_Connect()

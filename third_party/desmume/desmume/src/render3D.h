@@ -404,6 +404,7 @@ public:
 	
 	virtual ClipperMode GetPreferredPolygonClippingMode() const;
 	const CPoly& GetClippedPolyByIndex(size_t index) const;
+	const CPoly* GetClippedPolyList() const { return this->_clippedPolyList; }
 	size_t GetClippedPolyCount() const;
 	
 	const POLY* GetRawPolyList() const;

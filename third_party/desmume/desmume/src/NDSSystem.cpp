@@ -38,6 +38,9 @@
 #include "MMU.h"
 #include "NDSSystem.h"
 #include "gfx3d.h"
+#ifdef PSP
+#include "hw_mark.h"
+#endif
 #include "GPU.h"
 #include "cp15.h"
 #include "bios.h"
@@ -53,9 +56,11 @@
 #include "version.h"
 #include "path.h"
 #ifdef PSP
+extern "C" void arm_jit_begin_exec(u32 proc, s32 arm9, s32 arm7, s32 limit, const u64 *timer_base);
 extern "C" unsigned int sceKernelGetSystemTimeLow(void);
 unsigned pspnds_prof_2d_us = 0;
 unsigned pspnds_prof_3d_us = 0;
+#include "psp_offload.h"
 #endif
 #include "slot1.h"
 #include "slot2.h"
@@ -167,6 +172,9 @@ int NDS_Init()
 	nds.idleFrameCounter = 0;
 	memset(nds.runCycleCollector,0,sizeof(nds.runCycleCollector));
 	MMU_Init();
+#ifdef PSP
+	pspnds_hw_mark("nds-init-mmu");
+#endif
 
 	//got to print this somewhere..
 	printf("%s\n", EMU_DESMUME_NAME_AND_VERSION());
@@ -181,6 +189,9 @@ int NDS_Init()
 		//why is this done here? shitty engineering. not intended.
 		NDS_RunAdvansceneAutoImport();
 	}
+#ifdef PSP
+	pspnds_hw_mark("nds-init-db");
+#endif
 	
 	armcpu_new(&NDS_ARM9,0);
 	armcpu_SetBaseMemoryInterface(&NDS_ARM9, &arm9_base_memory_iface);
@@ -191,18 +202,33 @@ int NDS_Init()
 	armcpu_SetBaseMemoryInterface(&NDS_ARM7, &arm7_base_memory_iface);
 	armcpu_SetBaseMemoryInterfaceData(&NDS_ARM7, NULL);
 	armcpu_ResetMemoryInterfaceToBase(&NDS_ARM7);
+#ifdef PSP
+	pspnds_hw_mark("nds-init-arm");
+#endif
 	
 	delete GPU;
 	GPU = new GPUSubsystem;
+#ifdef PSP
+	pspnds_hw_mark("nds-init-gpu");
+#endif
 	
 	if (SPU_Init(SNDCORE_DUMMY, 740) != 0)
 		return -1;
+#ifdef PSP
+	pspnds_hw_mark("nds-init-spu");
+#endif
 	
 	delete wifiHandler;
 	wifiHandler = new WifiHandler;
+#ifdef PSP
+	pspnds_hw_mark("nds-init-wifi");
+#endif
 
 	cheats = new CHEATS();
 	cheatSearch = new CHEATSEARCH();
+#ifdef PSP
+	pspnds_hw_mark("nds-init-cheats");
+#endif
 
 	return 0;
 }
@@ -732,7 +758,13 @@ int NDS_LoadROM(const char *filename, const char *physicalName, const char *logi
 	if (filename == NULL)
 		return -1;
 
+#ifdef PSP
+	pspnds_hw_mark("load-begin");
+#endif
 	ret = rom_init_path(filename, physicalName, logicalFilename);
+#ifdef PSP
+	pspnds_hw_mark(ret < 1 ? "load-open-fail" : "load-open-ok");
+#endif
 	if (ret < 1)
 		return ret;
 
@@ -745,6 +777,9 @@ int NDS_LoadROM(const char *filename, const char *physicalName, const char *logi
 		ret = -1;
 		return ret;
 	}
+#ifdef PSP
+	pspnds_hw_mark("load-header-ok");
+#endif
 	
 	gameInfo.populate();
 	
@@ -763,6 +798,9 @@ int NDS_LoadROM(const char *filename, const char *physicalName, const char *logi
 		first = false;
 		gameInfo.crc = (u32)crc32(gameInfo.crc, fROMBuffer, read);
 	}
+#ifdef PSP
+	pspnds_hw_mark("load-crc-done");
+#endif
 
 	gameInfo.chipID  = 0xC2;														// The Manufacturer ID is defined by JEDEC (C2h = Macronix)
 	if (!gameInfo.isHomebrew())
@@ -843,7 +881,13 @@ int NDS_LoadROM(const char *filename, const char *physicalName, const char *logi
 	}
 
 	//UnloadMovieEmulationSettings(); called in NDS_Reset()
+#ifdef PSP
+	pspnds_hw_mark("load-reset-begin");
+#endif
 	NDS_Reset();
+#ifdef PSP
+	pspnds_hw_mark("load-reset-end");
+#endif
 
 	return ret;
 }
@@ -1327,6 +1371,13 @@ struct Sequencer
 	}
 
 } sequencer;
+
+#ifdef PSP
+extern "C" int pspnds_jit_slice_live(void)
+{
+	return execute && !sequencer.reschedule;
+}
+#endif
 
 void NDS_RescheduleGXFIFO(u32 cost)
 {
@@ -2022,6 +2073,9 @@ static /*donotinline*/ std::pair<s32,s32> armInnerLoop(
 #ifdef HAVE_JIT
 				if (jit && doarm7 && arm9 < arm7)
 				{
+#ifdef PSP_CATCHUP_ASM
+					arm9 = arm_jit_catchup(0, arm9, arm7, s32next, &nds_timer_base);
+#else
 					do
 					{
 						arm9 += armcpu_exec<ARMCPU_ARM9,true>();
@@ -2029,6 +2083,7 @@ static /*donotinline*/ std::pair<s32,s32> armInnerLoop(
 					}
 					while (arm9 < arm7 && arm9 < s32next && !sequencer.reschedule && execute
 						&& !(NDS_ARM9.freeze & CPU_FREEZE_WAIT_IRQ) && !nds.freezeBus);
+#endif
 				}
 				else
 					arm9 += armcpu_exec<ARMCPU_ARM9,jit>();
@@ -2074,6 +2129,9 @@ static /*donotinline*/ std::pair<s32,s32> armInnerLoop(
 #ifdef HAVE_JIT
 				if (jit && doarm9 && arm7 < arm9)
 				{
+#ifdef PSP_CATCHUP_ASM
+					arm7 = arm_jit_catchup(1, arm7, arm9, s32next, &nds_timer_base);
+#else
 					do
 					{
 						arm7 += (armcpu_exec<ARMCPU_ARM7,true>()<<1);
@@ -2081,6 +2139,7 @@ static /*donotinline*/ std::pair<s32,s32> armInnerLoop(
 					}
 					while (arm7 < arm9 && arm7 < s32next && !sequencer.reschedule && execute
 						&& !(NDS_ARM7.freeze & (CPU_FREEZE_WAIT_IRQ|CPU_FREEZE_OVERCLOCK_HACK)) && !nds.freezeBus);
+#endif
 				}
 				else
 					arm7 += (armcpu_exec<ARMCPU_ARM7,jit>()<<1);
@@ -2131,6 +2190,69 @@ static /*donotinline*/ std::pair<s32,s32> armInnerLoop(
 
 	return std::make_pair(arm9, arm7);
 }
+
+#ifdef PSP
+// Run ARM9 on the main CPU and ARM7 on the Media Engine / worker for the same
+// hardware timeslice. Cycle accounting stays in the interpreter units; the
+// two CPUs no longer wait for each other after every instruction.
+#ifdef HAVE_JIT
+template<bool jit>
+#endif
+static std::pair<s32,s32> armParallelLoop(
+	const u64 nds_timer_base, const s32 s32next, s32 arm9, s32 arm7)
+{
+	s32 timer = minarmtime<true,true>(arm9, arm7);
+	while (timer < s32next && !sequencer.reschedule && execute)
+	{
+		const bool run9 = !(NDS_ARM9.freeze & CPU_FREEZE_WAIT_IRQ) && !nds.freezeBus;
+		const bool run7 = !(NDS_ARM7.freeze & (CPU_FREEZE_WAIT_IRQ | CPU_FREEZE_OVERCLOCK_HACK)) && !nds.freezeBus;
+
+		if (run7)
+			psp_offload_arm7_start(arm7, s32next);
+
+		if (run9)
+		{
+			do
+			{
+#ifdef HAVE_JIT
+				arm9 += armcpu_exec<ARMCPU_ARM9, jit>();
+#else
+				arm9 += armcpu_exec<ARMCPU_ARM9>();
+#endif
+				// Keep nds_timer moving while ARM7 runs on the worker so
+				// timers and MMU cycle accounting do not jump a whole slice.
+				s32 arm7now = run7 ? psp_offload_arm7_progress() : arm7;
+				nds_timer = nds_timer_base + minarmtime<true,true>(arm9, arm7now);
+			}
+			while (arm9 < s32next && !sequencer.reschedule && execute
+				&& !(NDS_ARM9.freeze & CPU_FREEZE_WAIT_IRQ) && !nds.freezeBus);
+		}
+		else
+		{
+			s32 temp = arm9;
+			arm9 = std::min(s32next, arm9 + kIrqWait);
+			nds.idleCycles[0] += arm9 - temp;
+			if (gxFIFO.size < 255) nds.freezeBus &= ~1;
+		}
+
+		if (run7)
+			arm7 = psp_offload_arm7_finish();
+		else
+		{
+			s32 temp = arm7;
+			arm7 = std::min(s32next, arm7 + kIrqWait);
+			nds.idleCycles[1] += arm7 - temp;
+		}
+
+		timer = minarmtime<true,true>(arm9, arm7);
+		nds_timer = nds_timer_base + timer;
+		if (!run9 && !run7)
+			break;
+	}
+
+	return std::make_pair(arm9, arm7);
+}
+#endif
 
 void NDS_debug_break()
 {
@@ -2234,9 +2356,21 @@ void NDS_exec(s32 nb)
 			#endif
 
 #ifdef HAVE_JIT
-			std::pair<s32,s32> arm9arm7 = CommonSettings.use_jit
-				? armInnerLoop<true,true,true>(nds_timer_base,s32next,arm9,arm7)
-				: armInnerLoop<true,true,false>(nds_timer_base,s32next,arm9,arm7);
+			std::pair<s32,s32> arm9arm7;
+#ifdef PSP
+			if (psp_offload_arm7_parallel())
+			{
+				arm9arm7 = CommonSettings.use_jit
+					? armParallelLoop<true>(nds_timer_base,s32next,arm9,arm7)
+					: armParallelLoop<false>(nds_timer_base,s32next,arm9,arm7);
+			}
+			else
+#endif
+			{
+				arm9arm7 = CommonSettings.use_jit
+					? armInnerLoop<true,true,true>(nds_timer_base,s32next,arm9,arm7)
+					: armInnerLoop<true,true,false>(nds_timer_base,s32next,arm9,arm7);
+			}
 #else
 				std::pair<s32,s32> arm9arm7 = armInnerLoop<true,true>(nds_timer_base,s32next,arm9,arm7);
 #endif
@@ -2568,13 +2702,21 @@ bool NDS_LegitBoot()
 //the fake firmware boot-up process
 bool NDS_FakeBoot()
 {
-	NDS_header * header = NDS_getROMHeader();
+	// Keep the header in aligned static storage. A heap copy can fail or land
+	// on a bad pointer after the ROM pager has taken most of the PSP heap, and
+	// the later 32-bit header field loads require 4-byte alignment.
+	static NDS_header headerStorage __attribute__((aligned(4)));
+	NDS_header * header = &headerStorage;
+	memcpy(header, &gameInfo.header, sizeof(NDS_header));
 
 	//DEBUG_reset();
 
-	if (!header) return false;
+	if (!gameInfo.reader) return false;
 
 	nds.isFakeBooted = true;
+#ifdef PSP
+	pspnds_hw_mark("fakeboot-header");
+#endif
 
 	//since we're bypassing the code to decrypt the secure area, we need to make sure its decrypted first
 	//this has not been validated on big endian systems. it almost positively doesn't work.
@@ -2601,13 +2743,25 @@ bool NDS_FakeBoot()
 		u32 dst = header->ARM9cpy;
 		for(u32 i = 0; i < header->ARM9binSize; i+=4)
 		{
-			u32 tmp = (hasSecureArea && ((src >= 0x4000) && (src < 0x8000)))?LE_TO_LOCAL_32(*(u32*)(gameInfo.secureArea + (src - 0x4000))):gameInfo.readROM(src);
+			u32 tmp;
+			if (hasSecureArea && ((src >= 0x4000) && (src < 0x8000)))
+			{
+				const u8 *secureWord = gameInfo.secureArea + (src - 0x4000);
+				tmp = LE_TO_LOCAL_32((u32)secureWord[0] | ((u32)secureWord[1] << 8) | ((u32)secureWord[2] << 16) | ((u32)secureWord[3] << 24));
+			}
+			else
+			{
+				tmp = gameInfo.readROM(src);
+			}
 
 			_MMU_write32<ARMCPU_ARM9>(dst, tmp);
 
 			dst += 4;
 			src += 4;
 		}
+#ifdef PSP
+		pspnds_hw_mark("fakeboot-arm9");
+#endif
 
 		//copy the arm7 program to the address specified by rom header
 		src = header->ARM7src;
@@ -2619,6 +2773,9 @@ bool NDS_FakeBoot()
 			dst += 4;
 			src += 4;
 		}
+#ifdef PSP
+		pspnds_hw_mark("fakeboot-arm7");
+#endif
 	}
 	
 	//bios does this (thats weird, though. shouldnt it get changed when the card is swapped in the firmware menu?
@@ -2652,6 +2809,9 @@ bool NDS_FakeBoot()
 	//the firmware will be booting to these entrypoint addresses via BX (well, the arm9 at least; is unverified for the arm7)
 	armcpu_init(&NDS_ARM7, header->ARM7exe);
 	armcpu_init(&NDS_ARM9, header->ARM9exe);
+#ifdef PSP
+	pspnds_hw_mark("fakeboot-cpu");
+#endif
 
 	//firmware sets REG_POSTFLG to the value indicating post-firmware status
 	MMU.ARM9_REG[0x300] = 1;
@@ -2716,10 +2876,14 @@ bool NDS_FakeBoot()
 	//--------------------------------
 
 	//Call the card post_fakeboot hook to perform additional initialization
-	slot1_device->post_fakeboot(ARMCPU_ARM9);
-	slot1_device->post_fakeboot(ARMCPU_ARM7);
+	if (slot1_device) {
+		slot1_device->post_fakeboot(ARMCPU_ARM9);
+		slot1_device->post_fakeboot(ARMCPU_ARM7);
+	}
+#ifdef PSP
+	pspnds_hw_mark("fakeboot-slot1");
+#endif
 
-	delete header;
 	return true;
 }
 
@@ -2798,12 +2962,27 @@ void NDS_Reset()
 	countLid = 0;
 	MicSampleSelection = 0;
 
+#ifdef PSP
+	pspnds_hw_mark("reset-mmu-begin");
+#endif
 	MMU_Reset();
+#ifdef PSP
+	pspnds_hw_mark("reset-mmu-end");
+#endif
 	SetupMMU(nds.Is_DebugConsole(),nds.Is_DSI());
 	JumbleMemory();
+#ifdef PSP
+	pspnds_hw_mark("reset-setupmmu-end");
+#endif
 
 	#ifdef HAVE_JIT
+#ifdef PSP
+		pspnds_hw_mark("reset-jit-begin");
+#endif
 		arm_jit_reset(CommonSettings.use_jit);
+#ifdef PSP
+		pspnds_hw_mark("reset-jit-end");
+#endif
 	#endif
 
 
@@ -2814,9 +2993,15 @@ void NDS_Reset()
 	MMU.ARM9_RW_MODE = BIT7(cp15.ctrl);
 	NDS_ARM9.intVector = 0xFFFF0000 * (BIT13(cp15.ctrl));
 	NDS_ARM9.LDTBit = !BIT15(cp15.ctrl); //TBit
+#ifdef PSP
+	pspnds_hw_mark("reset-cp15-end");
+#endif
 
 	PrepareBiosARM7();
 	PrepareBiosARM9();
+#ifdef PSP
+	pspnds_hw_mark("reset-bios-end");
+#endif
 
 	if (extFirmwareObj)
 	{
@@ -2828,6 +3013,9 @@ void NDS_Reset()
 	bool willBootFromFirmware = false;
 	bool bootResult = false;
 	
+#ifdef PSP
+	pspnds_hw_mark("reset-fw-begin");
+#endif
 	extFirmwareObj = new CFIRMWARE();
 	
 	// First, load the firmware from an external file if requested.
@@ -2847,6 +3035,9 @@ void NDS_Reset()
 	{
 		//bios (or firmware) sets this default, which is generally not important for retail games but some homebrews are depending on
 		_MMU_write08<ARMCPU_ARM9>(REG_WRAMCNT,3);
+#ifdef PSP
+		pspnds_hw_mark("reset-wramcnt-end");
+#endif
 	}
 	
 	if (didLoadExtFirmware)
@@ -2858,7 +3049,13 @@ void NDS_Reset()
 	{
 		// If we didn't successfully load firmware from somewhere, then we need to use
 		// our own internal firmware as a stand-in.
+#ifdef PSP
+		pspnds_hw_mark("reset-fw-default-begin");
+#endif
 		NDS_InitDefaultFirmware(&MMU.fw.data);
+#ifdef PSP
+		pspnds_hw_mark("reset-fw-default-end");
+#endif
 	}
 	
 	// Load the firmware settings.
@@ -2874,6 +3071,9 @@ void NDS_Reset()
 	{
 		// Otherwise, just use our version of the firmware config.
 		NDS_ApplyFirmwareSettingsWithConfig(&MMU.fw.data, CommonSettings.fwConfig);
+#ifdef PSP
+		pspnds_hw_mark("reset-fw-apply-end");
+#endif
 	}
 	
 	// Finally, boot the firmware.
@@ -2883,19 +3083,37 @@ void NDS_Reset()
 	}
 	else
 	{
+#ifdef PSP
+		pspnds_hw_mark("reset-fakeboot-begin");
+#endif
 		bootResult = NDS_FakeBoot();
+#ifdef PSP
+		pspnds_hw_mark("reset-fakeboot-end");
+#endif
 	}
 	
 	// Init calibration info
 	memcpy(&TSCal, extFirmwareObj->getTouchCalibrate(), sizeof(TSCalInfo));
 
+#ifdef PSP
+	pspnds_hw_mark("reset-gpu-begin");
+#endif
 	GPU->Reset();
+#ifdef PSP
+	pspnds_hw_mark("reset-gpu-end");
+#endif
 
 	wifiHandler->Reset();
 	wifiHandler->CommStart();
 
+#ifdef PSP
+	pspnds_hw_mark("reset-spu-begin");
+#endif
 	SPU_DeInit();
 	SPU_ReInit(!willBootFromFirmware && bootResult);
+#ifdef PSP
+	pspnds_hw_mark("reset-spu-end");
+#endif
 
 	//this needs to happen last, pretty much, since it establishes the correct scheduling state based on all of the above initialization
 	initSchedule();

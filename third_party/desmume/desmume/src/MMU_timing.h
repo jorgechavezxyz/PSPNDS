@@ -269,7 +269,13 @@ template<> FORCEINLINE FetchAccessUnit<0,MMU_AT_DATA>& MMU_struct_timing::armDat
 template<> FORCEINLINE FetchAccessUnit<1,MMU_AT_DATA>& MMU_struct_timing::armDataFetch<1>() { return this->arm7dataFetch; }
 
 
+#ifdef PSP
+#include "psp_mmu.h"
+extern MMU_struct_timing MMU_timing_storage;
+#define MMU_timing (*pspnds_mmu_timing())
+#else
 extern MMU_struct_timing MMU_timing;
+#endif
 
 
 
