@@ -12,11 +12,14 @@ enum {
 
 void gu_display_init();
 void gu_display_shutdown();
-uint16_t *gu_display_framebuffer();
+// The menus draw with the CPU: into the buffer that is not on screen, then show it.
+uint16_t *gu_display_back_buffer();
+void gu_display_flip();
 void gu_display_begin_frame();
-void gu_display_draw_screen(const uint16_t *src, int dx, int dy);
+// Draws a 256x192 picture into a rectangle.
+void gu_display_draw_screen(const uint16_t *src, int dx, int dy, int w, int h, bool smooth);
 // Same for a 256x192 8888 picture in VRAM.
-void gu_display_draw_vram(unsigned offset, int dx, int dy);
+void gu_display_draw_vram(unsigned offset, int dx, int dy, int w, int h, bool smooth);
 void gu_display_draw_sprite5551(const uint16_t *src, int texW, int texH, int dx, int dy, int w, int h);
 void gu_display_end_frame();
 // Waits until the GE is done with the list just finished. The total goes in pspnds-baseline.txt.

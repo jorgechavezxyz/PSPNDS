@@ -68,7 +68,9 @@ PPSSPP samples over one second:
 ## Performance path
 
 - Display: GU textures from DS BGR555 `nativeBuffer16`, with a software 555-to-565 fallback
-- Frameskip: default 1 after frame 30, adaptive 1-3, adjustable 0-3 from the pause menu. Skip 0 presents every frame
+- Frameskip starts after frame 30. `adaptive=1` skips up to `frameskip` frames in a row, and only while the game is more than a frame late. `adaptive=0` always skips that many. `frameskip=0` presents every frame
+- The main loop holds the game to 59.83 frames a second. Debug runs (`pspnds-debug`) are not held back
+- `options_off` in `pspnds.ini` holds the `PSPNDS_OPT_*` bits that are off. A `pspnds-no...` marker file still turns its part off
 - GU present is skipped on frameskipped frames
 - VFPU: 16-byte framebuffer clears, audio grain copy/mute, DMA and scanline copies, and 16-bit copy-or pixel paths
 - Audio: dedicated `sceAudio-thread`. The Media Engine / worker is reserved for SoftRasterizer and, on hardware, ARM7

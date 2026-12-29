@@ -22,7 +22,10 @@ See `PINNED.txt`.
 
 - `src/core/` PSP adaptations: ROM pager, memory budget, dynarec glue
 - `src/core/jit/` Xiro MIPS dynarec, rebased onto current DeSmuME and forced to one-instruction blocks
-- `src/frontend/psp/` native boot, ROM browser, input, GU present, audio, pause menu
+- `src/frontend/psp/` native boot, ROM browser, GU present, audio
+  - `ui.cpp` game list, loading, pause menu. `ui_settings.cpp` settings, button mapping, custom layout. `ui_draw.cpp` drawing and menu input
+  - `ui_config.cpp` settings file, and `ui_place_screens()`, the only place that knows where the DS screens go
+  - `pad_map.cpp` PSP buttons and stick to DS buttons, stylus and shortcuts. It has no PSP calls, so it can be tested on a desktop
 - `src/frontend/host/oracle.cpp` desktop interpreter frontend
 - `tools/make_homebrew_rom.py` builds `testdata/homebrew_pattern.nds`
 - `tools/ppsspp/run.sh` copies the EBOOT onto a PPSSPP memstick

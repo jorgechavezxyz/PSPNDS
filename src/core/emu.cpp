@@ -62,6 +62,12 @@ static int s_cfgArm7 = -1;
 static void pspnds_apply_offload();
 
 static bool file_exists(const char *path);
+static unsigned s_options = PSPNDS_OPT_ALL;
+
+static bool wanted(unsigned option, const char *offFile)
+{
+	return (s_options & option) && !file_exists(offFile);
+}
 
 // Write a number from 1 to 16 into "pspnds-blocksize" to test longer dynarec
 // blocks. Without the file, blocks stay at one instruction.
@@ -76,24 +82,24 @@ static void pspnds_apply_block_size()
 	}
 	// The block window is shared state, so only one CPU thread may use it.
 	mips_jit_set_block_size(psp_offload_arm7_parallel() ? 1 : ops);
-	idle_skip_set_enabled(!file_exists("pspnds-noidle"));
-	arm_jit_set_groups(!file_exists("pspnds-nogroup"));
-	arm_jit_set_units(!file_exists("pspnds-nounit"));
-	pspnds_jit_fastmem = !file_exists("pspnds-nofastmem");
+	idle_skip_set_enabled(wanted(PSPNDS_OPT_IDLE, "pspnds-noidle"));
+	arm_jit_set_groups(wanted(PSPNDS_OPT_UNITS, "pspnds-nogroup"));
+	arm_jit_set_units(wanted(PSPNDS_OPT_UNITS, "pspnds-nounit"));
+	pspnds_jit_fastmem = wanted(PSPNDS_OPT_MEMORY, "pspnds-nofastmem");
 	extern bool pspnds_gxevent;
-	pspnds_gxevent = !file_exists("pspnds-nogxevent");
+	pspnds_gxevent = wanted(PSPNDS_OPT_STOPS, "pspnds-nogxevent");
 	extern bool pspnds_pass_stops, pspnds_time_all;
-	pspnds_pass_stops = !file_exists("pspnds-nopass");
-	pspnds_jit_direct = !file_exists("pspnds-nodirect");
+	pspnds_pass_stops = wanted(PSPNDS_OPT_STOPS, "pspnds-nopass");
+	pspnds_jit_direct = wanted(PSPNDS_OPT_UNITS, "pspnds-nodirect");
 	extern bool pspnds_jit_short;
-	pspnds_jit_short = !file_exists("pspnds-noshort");
+	pspnds_jit_short = wanted(PSPNDS_OPT_UNITS, "pspnds-noshort");
 	extern bool pspnds_jit_bios, pspnds_dma_vram;
-	pspnds_jit_bios = !file_exists("pspnds-nobios");
-	pspnds_dma_vram = !file_exists("pspnds-novram");
+	pspnds_jit_bios = wanted(PSPNDS_OPT_BIOS, "pspnds-nobios");
+	pspnds_dma_vram = wanted(PSPNDS_OPT_MEMORY, "pspnds-novram");
 	extern bool pspnds_ge2d_repeat;
-	pspnds_ge2d_repeat = !file_exists("pspnds-norepeat");
+	pspnds_ge2d_repeat = wanted(PSPNDS_OPT_LINES, "pspnds-norepeat");
 	extern bool pspnds_ge2d_keep_direct;
-	pspnds_ge2d_keep_direct = !file_exists("pspnds-nokeeprows");
+	pspnds_ge2d_keep_direct = wanted(PSPNDS_OPT_LINES, "pspnds-nokeeprows");
 	idle_skip_reset();
 }
 #endif
@@ -278,7 +284,7 @@ bool pspnds_init(const char *romPath, const char *saveDir)
 	printf("PSPNDS: save dir module=%s battery=%s\n", path.pathToModule, path.pathToBattery);
 #ifdef PSP
 	pspnds_apply_block_size();
-	if (!file_exists("pspnds-interpreter") && pspnds_probe_free_ram() >= 768u * 1024u && mips_jit_init()) {
+	if (wanted(PSPNDS_OPT_JIT, "pspnds-interpreter") && pspnds_probe_free_ram() >= 768u * 1024u && mips_jit_init()) {
 		s_jit = true;
 		CommonSettings.use_jit = true;
 #ifdef HAVE_JIT
@@ -321,7 +327,7 @@ static void pspnds_apply_offload()
 {
 	const bool wantOffload = (s_cfgOffload >= 0)
 		? (s_cfgOffload != 0)
-		: !file_exists("pspnds-serial");
+		: wanted(PSPNDS_OPT_WORKER, "pspnds-serial");
 	if (wantOffload)
 		me_worker_init();
 	psp_offload_set_enabled(wantOffload && me_worker_ready() ? 1 : 0);
@@ -349,6 +355,15 @@ static void pspnds_apply_offload()
 		psp_offload_arm7_parallel() ? 1 : 0);
 }
 #endif
+
+void pspnds_set_options(unsigned options)
+{
+#ifdef PSP
+	s_options = options;
+#else
+	(void)options;
+#endif
+}
 
 void pspnds_configure_offload(int enableOffload, int arm7Parallel)
 {

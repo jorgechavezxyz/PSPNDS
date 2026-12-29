@@ -15,8 +15,8 @@
 
 // A frame is one clear and a handful of sprites, well under 16 KB.
 static unsigned int __attribute__((aligned(16))) s_list[4096];
-// Offset of the buffer being drawn. The other one is on screen.
-static unsigned int s_backOffset = FB_BYTES;
+// Offset of the buffer on screen. The other one is free to draw in.
+static unsigned int s_shownOffset = 0;
 static unsigned int s_flipVcount = 0;
 static bool s_ready = false;
 static bool s_inFrame = false;
@@ -60,9 +60,17 @@ void gu_display_shutdown()
 	s_ready = false;
 }
 
-uint16_t *gu_display_framebuffer()
+uint16_t *gu_display_back_buffer()
 {
-	return (uint16_t *)VRAM_UNCACHED;
+	return (uint16_t *)(uintptr_t)(VRAM_UNCACHED + (s_shownOffset ? 0 : FB_BYTES));
+}
+
+void gu_display_flip()
+{
+	s_shownOffset = s_shownOffset ? 0 : FB_BYTES;
+	sceDisplaySetFrameBuf((void *)(uintptr_t)(VRAM_UNCACHED + s_shownOffset), BUF_WIDTH,
+		PSP_DISPLAY_PIXEL_FORMAT_565, PSP_DISPLAY_SETBUF_NEXTFRAME);
+	s_flipVcount = sceDisplayGetVcount();
 }
 
 bool gu_display_ready()
@@ -74,43 +82,55 @@ void gu_display_begin_frame()
 {
 	if (!s_ready)
 		return;
-	// The menus present buffer 0 themselves, so ask which buffer is on screen.
-	void *shown = 0;
-	int stride = 0, format = 0;
-	sceDisplayGetFrameBuf(&shown, &stride, &format, PSP_DISPLAY_SETBUF_NEXTFRAME);
-	s_backOffset = (((uintptr_t)shown & 0x001FFFFFu) == 0) ? FB_BYTES : 0;
 	// The last flip lands at the next vblank. Only wait if it has not passed.
 	if (sceDisplayGetVcount() == s_flipVcount)
 		sceDisplayWaitVblankStart();
 	sceGuStart(GU_DIRECT, s_list);
-	sceGuDrawBufferList(GU_PSM_5650, (void *)(uintptr_t)s_backOffset, BUF_WIDTH);
+	sceGuDrawBufferList(GU_PSM_5650, (void *)(uintptr_t)(s_shownOffset ? 0 : FB_BYTES), BUF_WIDTH);
 	sceGuClearColor(0);
 	sceGuClear(GU_COLOR_BUFFER_BIT);
 	sceGuEnable(GU_TEXTURE_2D);
 	s_inFrame = true;
 }
 
-static void draw_bound_screen(int dx, int dy)
+struct GuScaledVertex {
+	float u, v;
+	int16_t x, y, z;
+};
+
+// Goes in strips, because the texture cache is small.
+static void draw_bound_screen(int dx, int dy, int w, int h, bool smooth)
 {
-	GuVertex *v = (GuVertex *)sceGuGetMemory(2 * sizeof(GuVertex));
-	v[0].u = 0;
-	v[0].v = 0;
-	v[0].x = (int16_t)dx;
-	v[0].y = (int16_t)dy;
-	v[0].z = 0;
-	v[1].u = 256;
-	v[1].v = 192;
-	v[1].x = (int16_t)(dx + 256);
-	v[1].y = (int16_t)(dy + 192);
-	v[1].z = 0;
+	const int strips = 8;
+	const bool scaled = w != 256 || h != 192;
+	const int filter = (smooth && scaled) ? GU_LINEAR : GU_NEAREST;
+	// Smoothing must not reach the row below the picture.
+	const float bottom = filter == GU_LINEAR ? 191.5f : 192.0f;
+	GuScaledVertex *v = (GuScaledVertex *)sceGuGetMemory(2 * strips * sizeof(GuScaledVertex));
+	for (int i = 0; i < strips; i++) {
+		const int left = w * i / strips, right = w * (i + 1) / strips;
+		GuScaledVertex *p = v + i * 2;
+		p[0].u = 256.0f * left / w;
+		p[0].v = 0.0f;
+		p[0].x = (int16_t)(dx + left);
+		p[0].y = (int16_t)dy;
+		p[0].z = 0;
+		p[1].u = 256.0f * right / w;
+		p[1].v = bottom;
+		p[1].x = (int16_t)(dx + right);
+		p[1].y = (int16_t)(dy + h);
+		p[1].z = 0;
+	}
+	sceGuTexFilter(filter, filter);
 	sceGuTexFunc(GU_TFX_REPLACE, GU_TCC_RGB);
 	sceGuDisable(GU_ALPHA_TEST);
 	sceGuDrawArray(GU_SPRITES,
-		GU_TEXTURE_16BIT | GU_VERTEX_16BIT | GU_TRANSFORM_2D,
-		2, 0, v);
+		GU_TEXTURE_32BITF | GU_VERTEX_16BIT | GU_TRANSFORM_2D,
+		2 * strips, 0, v);
+	sceGuTexFilter(GU_NEAREST, GU_NEAREST);
 }
 
-void gu_display_draw_screen(const uint16_t *src, int dx, int dy)
+void gu_display_draw_screen(const uint16_t *src, int dx, int dy, int w, int h, bool smooth)
 {
 	if (!s_ready || !s_inFrame || !src)
 		return;
@@ -118,10 +138,10 @@ void gu_display_draw_screen(const uint16_t *src, int dx, int dy)
 	sceKernelDcacheWritebackRange((void *)src, 256 * 192 * sizeof(uint16_t));
 	sceGuTexMode(GU_PSM_5551, 0, 0, 0);
 	sceGuTexImage(0, 256, 256, 256, src);
-	draw_bound_screen(dx, dy);
+	draw_bound_screen(dx, dy, w, h, smooth);
 }
 
-void gu_display_draw_vram(unsigned offset, int dx, int dy)
+void gu_display_draw_vram(unsigned offset, int dx, int dy, int w, int h, bool smooth)
 {
 	if (!s_ready || !s_inFrame)
 		return;
@@ -129,7 +149,7 @@ void gu_display_draw_vram(unsigned offset, int dx, int dy)
 	sceGuTexMode(GU_PSM_8888, 0, 0, 0);
 	sceGuTexImage(0, 256, 256, 256, (const void *)(uintptr_t)(0x04000000u + offset));
 	sceGuTexFlush();
-	draw_bound_screen(dx, dy);
+	draw_bound_screen(dx, dy, w, h, smooth);
 }
 
 void gu_display_restore_state()
@@ -197,8 +217,6 @@ void gu_display_end_frame()
 		return;
 	sceGuFinish();
 	gu_display_wait();
-	sceDisplaySetFrameBuf((void *)(uintptr_t)(VRAM_UNCACHED + s_backOffset), BUF_WIDTH,
-		PSP_DISPLAY_PIXEL_FORMAT_565, PSP_DISPLAY_SETBUF_NEXTFRAME);
-	s_flipVcount = sceDisplayGetVcount();
+	gu_display_flip();
 	s_inFrame = false;
 }

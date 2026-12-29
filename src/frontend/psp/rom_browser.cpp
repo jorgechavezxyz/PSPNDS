@@ -23,25 +23,58 @@ static void strip_ext_title(const char *name, char *out, size_t outSize)
 		out[n - 4] = 0;
 }
 
-static void utf16_title(const uint16_t *src, char *out, size_t outSize)
+// The menu font has plain ASCII only.
+static char plain_letter(uint16_t ch)
 {
-	size_t o = 0;
-	for (int i = 0; i < 128 && o + 1 < outSize; i++) {
-		uint16_t ch = src[i];
-		if (ch == 0)
-			break;
-		if (ch == '\n' || ch == '\r') {
-			if (o > 0 && out[o - 1] != ' ')
-				out[o++] = ' ';
-			continue;
+	static const char latin[] =
+		"AAAAAAACEEEEIIIIDNOOOOOxOUUUUYPsaaaaaaaceeeeiiiidnooooo/ouuuuypy"; // 0xC0 to 0xFF
+	if (ch >= 32 && ch <= 126)
+		return (char)ch;
+	if (ch >= 0xC0 && ch <= 0xFF)
+		return latin[ch - 0xC0];
+	if (ch == 0x2018 || ch == 0x2019)
+		return '\'';
+	if (ch == 0x201C || ch == 0x201D)
+		return '"';
+	if (ch == 0x2013 || ch == 0x2014 || ch == 0x30FC)
+		return '-';
+	if (ch == 0xA0 || ch == 0x3000)
+		return ' ';
+	return 0;
+}
+
+// A banner title has one to three lines. The last of several is the publisher.
+static bool banner_title(const uint16_t *src, char *title, size_t titleSize, char *publisher, size_t publisherSize)
+{
+	char text[129];
+	int n = 0, lastLine = 0, lost = 0;
+	for (int i = 0; i < 128 && src[i]; i++) {
+		if (src[i] == '\n') {
+			lastLine = n;
+			text[n++] = '\n';
+		} else if (src[i] >= 32) {
+			const char c = plain_letter(src[i]);
+			if (c)
+				text[n++] = c;
+			else if (src[i] != 0xA9 && src[i] != 0xAE && src[i] != 0x2122)
+				lost++;
 		}
-		if (ch < 32 || ch > 126)
-			ch = '?';
-		out[o++] = (char)ch;
 	}
-	while (o > 0 && out[o - 1] == ' ')
-		o--;
-	out[o] = 0;
+	text[n] = 0;
+	if (n == 0 || lost * 2 > n)
+		return false; // not in a script the font can show
+	if (lastLine > 0) {
+		snprintf(publisher, publisherSize, "%s", text + lastLine + 1);
+		text[lastLine] = 0;
+	}
+	for (char *c = text; *c; c++) {
+		if (*c == '\n')
+			*c = ' ';
+	}
+	if (!text[0])
+		return false;
+	snprintf(title, titleSize, "%s", text);
+	return true;
 }
 
 static void decode_icon(const uint8_t *bitmap, const uint16_t *palette, uint16_t *dst)
@@ -58,7 +91,11 @@ static void decode_icon(const uint8_t *bitmap, const uint16_t *palette, uint16_t
 						int y = tileY * 8 + row;
 						uint16_t color = 0;
 						if (idx[p] != 0)
+						{
 							color = bgr555_to_565(palette[idx[p]]);
+							if (!color)
+								color = 0x0020; // 0 stands for see-through
+						}
 						dst[y * 32 + x] = color;
 					}
 				}
@@ -93,6 +130,7 @@ void rom_browser_load_meta(RomEntry *rom)
 		return;
 	strip_ext_title(rom->name, rom->title, sizeof(rom->title));
 	rom->gameCode[0] = 0;
+	rom->publisher[0] = 0;
 	rom->hasIcon = false;
 	rom->size = 0;
 	memset(rom->icon, 0, sizeof(rom->icon));
@@ -130,13 +168,10 @@ void rom_browser_load_meta(RomEntry *rom)
 				palette[i] = (uint16_t)(banner[0x220 + i * 2] | (banner[0x221 + i * 2] << 8));
 			decode_icon(banner + 0x20, palette, rom->icon);
 			rom->hasIcon = true;
-			char bannerTitle[96];
 			uint16_t english[128];
 			for (int i = 0; i < 128; i++)
 				english[i] = (uint16_t)(banner[0x340 + i * 2] | (banner[0x341 + i * 2] << 8));
-			utf16_title(english, bannerTitle, sizeof(bannerTitle));
-			if (bannerTitle[0])
-				snprintf(rom->title, sizeof(rom->title), "%s", bannerTitle);
+			banner_title(english, rom->title, sizeof(rom->title), rom->publisher, sizeof(rom->publisher));
 		}
 	}
 	fclose(f);
@@ -185,6 +220,33 @@ static int scan_dir(RomEntry *roms, int count, int maxRoms, const char *dir, int
 	return count;
 }
 
+static uint32_t header_word(const uint8_t *header, int at)
+{
+	return header[at] | (header[at + 1] << 8) | (header[at + 2] << 16) | ((uint32_t)header[at + 3] << 24);
+}
+
+bool rom_browser_valid(const char *path)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f)
+		return false;
+	uint8_t header[0x40];
+	const bool read = fread(header, 1, sizeof(header), f) == sizeof(header) && fseek(f, 0, SEEK_END) == 0;
+	const uint32_t size = read ? (uint32_t)ftell(f) : 0;
+	fclose(f);
+	if (!read)
+		return false;
+	// Both programs must be inside the file and load into the DS's memory.
+	for (int at = 0x20; at <= 0x30; at += 0x10) {
+		const uint32_t offset = header_word(header, at), load = header_word(header, at + 8), length = header_word(header, at + 12);
+		if (offset < 0x40 || length == 0 || offset > size || length > size - offset)
+			return false;
+		if ((load >> 24) != 2 && (load >> 24) != 3)
+			return false;
+	}
+	return true;
+}
+
 int rom_browser_scan(RomEntry *roms, int maxRoms)
 {
 	const char *dirs[] = {
@@ -208,6 +270,17 @@ int rom_browser_scan(RomEntry *roms, int maxRoms)
 				roms[j] = tmp;
 			}
 		}
+	}
+	// Two copies of a game are told apart by their file names.
+	for (int i = 0; i + 1 < count; i++) {
+		int same = i + 1;
+		while (same < count && !strcasecmp(roms[same].title, roms[i].title))
+			same++;
+		if (same == i + 1)
+			continue;
+		for (int j = i; j < same; j++)
+			strip_ext_title(roms[j].name, roms[j].title, sizeof(roms[j].title));
+		i = same - 1;
 	}
 	return count;
 }

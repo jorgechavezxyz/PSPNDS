@@ -2,57 +2,28 @@
 
 #include "emu.h"
 #include "rom_browser.h"
+#include "ui_config.h"
 
-#include <stddef.h>
-#include <stdint.h>
-
-enum UiLayout {
-	UI_LAYOUT_STACKED = 0,
-	UI_LAYOUT_SWAPPED,
-	UI_LAYOUT_TOP,
-	UI_LAYOUT_BOTTOM
-};
+#define PSPNDS_VERSION "0.2.0"
 
 enum UiPauseResult {
 	UI_PAUSE_RESUME = 1,
-	UI_PAUSE_QUIT_LIST = 2,
-	UI_PAUSE_EXIT = 3
+	UI_PAUSE_QUIT_LIST,
+	UI_PAUSE_RESET,
+	UI_PAUSE_EXIT
 };
 
-struct UiConfig {
-	int theme;
-	int shell;
-	int layout;
-	int frameskip;
-	int adaptive;
-	int hud;
-	int mute;
-	int renderer3d; // PSPNDS_3D_*
-	int renderer2d; // 1: composite on the PSP GPU
-};
-
-struct UiPlayState {
-	int layout;
-	int cursorX;
-	int cursorY;
-	int frames;
-	int fps;
-	size_t freeRam;
-	int frameskip;
-	int adaptive;
-	int hud;
-};
-
-void ui_config_defaults(UiConfig *cfg);
-void ui_config_load(UiConfig *cfg);
-void ui_config_save(const UiConfig *cfg);
-
-void ui_set_framebuffer(uint16_t *fb);
-void ui_present();
-
+// Index of the chosen game, or -1 to close the program.
 int ui_run_browser(RomEntry *roms, int romCount, UiConfig *cfg);
-void ui_draw_loading(const RomEntry *rom, const char *stage);
-void ui_draw_message(const char *title, const char *detail);
+void ui_draw_loading(const UiConfig &cfg, const RomEntry *rom, const char *stage);
+// Shows an error until a button is pressed.
+void ui_run_message(const UiConfig &cfg, const char *title, const char *detail);
+int ui_run_pause(const PspNdsFrame &frame, UiConfig *cfg, const char *gameTitle);
 
-int ui_run_pause(const PspNdsFrame &frame, UiPlayState *play, UiConfig *cfg, const char *gameTitle);
-void ui_draw_play_overlay(const UiPlayState &play, const char *overlay);
+// frame is the paused game, or null in the game list.
+void ui_run_settings(UiConfig *cfg, const PspNdsFrame *frame);
+bool ui_confirm(const UiConfig &cfg, const char *title, const char *detail, const char *yes);
+const char *ui_screens_name(int screens);
+void ui_step_screens(UiConfig *cfg, int dir);
+// The paused game in its layout, darkened for a menu.
+void ui_draw_paused_game(const UiConfig &cfg, const PspNdsFrame &frame);

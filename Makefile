@@ -176,7 +176,7 @@ endif
 PSP_FLAGS := $(DEPFLAGS) $(ME_FLAGS) -O2 -G0 -std=c++14 -DPSP -DHAVE_JIT -DPSPNDS_USE_ME -DHOST_32 -DLSB_FIRST -D_GNU_SOURCE -ffast-math -fexceptions -fno-rtti -fpermissive -include strings.h -include src/core/jit/jit_compat.h $(INCLUDES) -Isrc/frontend/psp -I$(PSPDEV)/psp/include -I$(PSPDEV)/psp/sdk/include
 PSP_HOT_FLAGS := $(DEPFLAGS) $(ME_FLAGS) -O3 -G0 -std=c++14 -DPSP -DHAVE_JIT -DPSPNDS_USE_ME -DHOST_32 -DLSB_FIRST -D_GNU_SOURCE -ffast-math -fexceptions -fno-rtti -fpermissive -include strings.h -include src/core/jit/jit_compat.h $(INCLUDES) -Isrc/frontend/psp -I$(PSPDEV)/psp/include -I$(PSPDEV)/psp/sdk/include
 PSP_CFLAGS := $(DEPFLAGS) -O2 -G0 -DPSP -DHOST_32 -DLSB_FIRST $(INCLUDES) -I$(PSPDEV)/psp/include -I$(PSPDEV)/psp/sdk/include
-PSP_CORE_SRCS := $(CORE_SRCS) src/core/jit/arm_jit.cpp src/core/jit/blockdecoder.cpp src/core/jit/jit_cycles.cpp src/core/jit/jit_hot.cpp src/core/jit/idle_skip.cpp src/core/jit/mips_code_emiter.cpp src/core/compat/pcap_stub.cpp src/frontend/psp/sound.cpp src/frontend/psp/gu_display.cpp src/frontend/psp/ge_render2d.cpp src/frontend/psp/ge_render3d.cpp src/frontend/psp/vfpu_ops.cpp src/frontend/psp/me_audio.cpp src/frontend/psp/me_worker.cpp src/frontend/psp/rom_browser.cpp src/frontend/psp/ui.cpp
+PSP_CORE_SRCS := $(CORE_SRCS) src/core/jit/arm_jit.cpp src/core/jit/blockdecoder.cpp src/core/jit/jit_cycles.cpp src/core/jit/jit_hot.cpp src/core/jit/idle_skip.cpp src/core/jit/mips_code_emiter.cpp src/core/compat/pcap_stub.cpp src/frontend/psp/sound.cpp src/frontend/psp/gu_display.cpp src/frontend/psp/ge_render2d.cpp src/frontend/psp/ge_render3d.cpp src/frontend/psp/vfpu_ops.cpp src/frontend/psp/me_audio.cpp src/frontend/psp/me_worker.cpp src/frontend/psp/rom_browser.cpp src/frontend/psp/ui_config.cpp src/frontend/psp/pad_map.cpp src/frontend/psp/ui_draw.cpp src/frontend/psp/ui_settings.cpp src/frontend/psp/ui.cpp
 PSP_ASM_SRCS := src/core/jit/DisableFPUExceptions.S src/core/jit/arm_jit_dispatch.S src/core/jit/arm_jit_run.S
 PSP_OBJS := $(patsubst %,build/psp/%.o,$(PSP_CORE_SRCS)) $(patsubst %,build/psp/%.o,$(PSP_ASM_SRCS))
 
@@ -248,7 +248,7 @@ build/psp/%.S.o: %.S
 	@mkdir -p $(dir $@)
 	$(PSP_CC) $(PSP_CFLAGS) -c $< -o $@
 
-build/psp/src/frontend/psp/ui.cpp.o: src/frontend/psp/ui.cpp src/frontend/psp/ui_font.h
+build/psp/src/frontend/psp/ui_draw.cpp.o: src/frontend/psp/ui_draw.cpp src/frontend/psp/ui_font.h
 	@mkdir -p $(dir $@)
 	$(PSP_CXX) $(PSP_FLAGS) -c $< -o $@
 

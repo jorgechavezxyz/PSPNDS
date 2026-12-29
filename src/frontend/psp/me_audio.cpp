@@ -18,6 +18,7 @@ static int16_t s_grain[2][kGrain * 2] __attribute__((aligned(64)));
 static volatile int s_running = 0;
 static volatile int s_mute = 0;
 static volatile int s_clear = 0;
+static volatile int s_volume = PSP_AUDIO_VOLUME_MAX;
 static int s_channel = -1;
 static int s_thread = -1;
 static bool s_usingMe = false;
@@ -30,7 +31,7 @@ static int audio_thread(SceSize, void *)
 		s_stretch.read(s_grain[next], kGrain, !s_running || s_mute || s_clear);
 		if (!s_stretch.playing())
 			s_clear = 0;
-		sceAudioOutputBlocking(s_channel, PSP_AUDIO_VOLUME_MAX, s_grain[next]);
+		sceAudioOutputBlocking(s_channel, s_volume, s_grain[next]);
 		next ^= 1;
 	}
 	return 0;
@@ -97,6 +98,11 @@ void me_audio_submit(const int16_t *samples, int sampleCount)
 void me_audio_mute(bool mute)
 {
 	s_mute = mute;
+}
+
+void me_audio_volume(int percent)
+{
+	s_volume = PSP_AUDIO_VOLUME_MAX * percent / 100;
 }
 
 void me_audio_clear()

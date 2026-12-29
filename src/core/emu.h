@@ -57,3 +57,18 @@ bool pspnds_2d_gpu();
 void pspnds_profile_snapshot(unsigned *cpuUs, unsigned *spuUs, unsigned *frames);
 void pspnds_profile_snapshot_ex(unsigned *cpuUs, unsigned *spuUs, unsigned *gpu2dUs, unsigned *gpu3dUs, unsigned *jitCompiled, unsigned *jitInterpreted, unsigned *frames);
 const char *pspnds_bios_mode_name();
+
+// Optimizations. All are exact, so they only change the speed. They are read when
+// a game starts. A pspnds-no... file next to the EBOOT still turns its part off.
+enum {
+	PSPNDS_OPT_JIT = 1,      // compile DS code instead of interpreting it
+	PSPNDS_OPT_UNITS = 2,    // compile whole lines that jump to each other
+	PSPNDS_OPT_IDLE = 4,     // skip loops that only wait
+	PSPNDS_OPT_STOPS = 8,    // pass scheduler stops that find nothing to do
+	PSPNDS_OPT_MEMORY = 16,  // short paths for memory and DMA
+	PSPNDS_OPT_BIOS = 32,    // compile the ARM9 BIOS too
+	PSPNDS_OPT_LINES = 64,   // keep 2D lines that did not change
+	PSPNDS_OPT_WORKER = 128, // second thread, or the Media Engine
+	PSPNDS_OPT_ALL = 255
+};
+void pspnds_set_options(unsigned options);

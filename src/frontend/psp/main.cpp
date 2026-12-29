@@ -9,6 +9,7 @@
 #include "psp_offload.h"
 #include "rom_browser.h"
 #include "ui.h"
+#include "pad_map.h"
 #include "hw_mark.h"
 extern unsigned int pspnds_jit_code_bytes();
 extern unsigned int pspnds_jit_full_resets;
@@ -35,14 +36,12 @@ PSP_HEAP_SIZE_KB(-1024);
 #define SCR_HEIGHT 272
 #define MAX_ROMS PSPNDS_MAX_ROMS
 
-static int s_running = 1;
-static int s_frameskip = 1;
-static bool s_adaptiveSkip = true;
+volatile int pspnds_running = 1; // 0 once Home > Exit was chosen
 static unsigned s_presentUs = 0;
 
 static int exit_callback(int, int, void *)
 {
-	s_running = 0;
+	pspnds_running = 0;
 	return 0;
 }
 
@@ -59,41 +58,6 @@ static void setup_callbacks()
 	int thid = sceKernelCreateThread("update_thread", callback_thread, 0x11, 0xFA0, 0, 0);
 	if (thid >= 0)
 		sceKernelStartThread(thid, 0, 0);
-}
-
-enum Layout { LAYOUT_STACKED, LAYOUT_SWAPPED, LAYOUT_TOP, LAYOUT_BOTTOM };
-
-struct UiState {
-	Layout layout;
-	int cursorX;
-	int cursorY;
-	bool paused;
-	bool dumped;
-	int frames;
-	int fps;
-	bool stylusDown;
-	size_t freeRam;
-	bool hud;
-};
-
-static uint16_t rgb555_to_565(uint16_t p)
-{
-	// DeSmuME nativeBuffer16 stores DS BGR555 with red in bits 0-4.
-	// PPSSPP's 565 framebuffer treats the high bits as blue, so pack BGR565.
-	unsigned r = (p >> 0) & 31;
-	unsigned g = (p >> 5) & 31;
-	unsigned b = (p >> 10) & 31;
-	return (uint16_t)((b << 11) | (g << 6) | r);
-}
-
-static void blit_screen(uint16_t *dst, int dstStride, int dx, int dy, const uint16_t *src)
-{
-	for (int y = 0; y < 192; y++) {
-		uint16_t *row = dst + (dy + y) * dstStride + dx;
-		const uint16_t *s = src + y * 256;
-		for (int x = 0; x < 256; x++)
-			row[x] = rgb555_to_565(s[x]);
-	}
 }
 
 static void clear_fb(uint16_t *dst, uint16_t color)
@@ -159,22 +123,6 @@ static void draw_text(uint16_t *dst, int x, int y, const char *text, uint16_t co
 		draw_char(dst, x + i * 6, y, text[i], color);
 }
 
-static void draw_cursor(uint16_t *dst, int x, int y)
-{
-	if (x < 0 || y < 0 || x >= SCR_WIDTH || y >= SCR_HEIGHT)
-		return;
-	for (int i = -3; i <= 3; i++) {
-		int px = x + i;
-		int py = y;
-		if (px >= 0 && px < SCR_WIDTH)
-			dst[py * BUF_WIDTH + px] = 0xFFFF;
-		px = x;
-		py = y + i;
-		if (py >= 0 && py < SCR_HEIGHT)
-			dst[py * BUF_WIDTH + px] = 0xFFFF;
-	}
-}
-
 static void dirname_of(const char *path, char *out, size_t outSize)
 {
 	snprintf(out, outSize, "%s", path);
@@ -217,14 +165,6 @@ static int debug_frame()
 	return frame;
 }
 
-// Leave an error on screen, but still let Home > Exit close the program.
-static void wait_for_exit()
-{
-	while (s_running)
-		sceKernelDelayThread(50 * 1000);
-	sceKernelExitGame();
-}
-
 static bool autoload_requested()
 {
 	return file_present("pspnds-autoload")
@@ -232,15 +172,15 @@ static bool autoload_requested()
 		|| file_present("ef0:/PSP/GAME/PSPNDS/pspnds-autoload");
 }
 
-static void apply_ui_config(const UiConfig &cfg, UiState &ui)
+// What can change while a game runs.
+static void apply_ui_config(const UiConfig &cfg)
 {
-	ui.layout = (Layout)cfg.layout;
-	s_frameskip = cfg.frameskip;
-	s_adaptiveSkip = cfg.adaptive != 0;
-	pspnds_set_3d_renderer(cfg.renderer3d);
+	// Changing the renderer rebuilds it, so skip that when nothing changed.
+	if (cfg.renderer3d != pspnds_3d_renderer())
+		pspnds_set_3d_renderer(cfg.renderer3d);
 	pspnds_set_2d_gpu(cfg.renderer2d != 0);
 	pspnds_set_audio_mute(cfg.mute != 0);
-	ui.hud = cfg.hud != 0;
+	me_audio_volume(cfg.volume);
 }
 
 static void save_dir_for(const char *romPath, char *saveDir, size_t saveDirSize)
@@ -254,7 +194,7 @@ static void save_dir_for(const char *romPath, char *saveDir, size_t saveDirSize)
 }
 
 static uint16_t s_hudLine[512 * 8] __attribute__((aligned(16)));
-static uint16_t s_cursorTex[16 * 8] __attribute__((aligned(16)));
+static uint16_t s_cursorTex[16 * 16] __attribute__((aligned(16)));
 
 static void hud_clear_line()
 {
@@ -298,99 +238,64 @@ static void hud_draw_text(int x, const char *text, uint16_t color)
 	}
 }
 
+// A ring with a dot, dark around the edge so that it shows on any picture.
 static void hud_build_cursor()
 {
-	vfpu_clear16(s_cursorTex, 0, 16 * 8);
-	for (int i = 0; i < 7; i++) {
-		s_cursorTex[3 * 16 + i] = 0xFFFF;
-		s_cursorTex[i * 16 + 3] = 0xFFFF;
+	static const char *const shape[11] = {
+		"...#####...",
+		"..#ooooo#..",
+		".#oo###oo#.",
+		"#oo#...#oo#",
+		"#o#..#..#o#",
+		"#o#.#o#.#o#",
+		"#o#..#..#o#",
+		"#oo#...#oo#",
+		".#oo###oo#.",
+		"..#ooooo#..",
+		"...#####..."
+	};
+	vfpu_clear16(s_cursorTex, 0, 16 * 16);
+	for (int y = 0; y < 11; y++) {
+		for (int x = 0; x < 11; x++) {
+			if (shape[y][x] != '.')
+				s_cursorTex[y * 16 + x] = shape[y][x] == 'o' ? 0xFFFF : 0x8000;
+		}
 	}
 }
 
-static void draw_screen(const uint16_t *ram, unsigned vram, int x, int y)
+static void draw_screen(const uint16_t *ram, unsigned vram, const UiRect &r, bool smooth)
 {
-	if (vram)
-		gu_display_draw_vram(vram, x, y);
-	else
-		gu_display_draw_screen(ram, x, y);
-}
-
-static void present(const PspNdsFrame &frame, const UiState &ui, uint16_t *fb)
-{
-	const uint16_t *top = frame.top;
-	const uint16_t *bot = frame.bottom;
-	unsigned vramTop = frame.vramTop;
-	unsigned vramBot = frame.vramBottom;
-	if (ui.layout == LAYOUT_SWAPPED) {
-		std::swap(top, bot);
-		std::swap(vramTop, vramBot);
-	}
-
-	char overlay[96];
-	snprintf(overlay, sizeof(overlay), "%d FPS", ui.fps);
-
-	if (gu_display_ready() && top && bot) {
-		gu_display_begin_frame();
-		if (ui.layout == LAYOUT_TOP) {
-			draw_screen(top, vramTop, 112, 40);
-		} else if (ui.layout == LAYOUT_BOTTOM) {
-			draw_screen(bot, vramBot, 112, 40);
-		} else {
-			draw_screen(top, vramTop, 0, 0);
-			draw_screen(bot, vramBot, 224, 80);
-		}
-
-		if (ui.hud) {
-			hud_clear_line();
-			hud_draw_plate(overlay);
-			hud_draw_text(4, overlay, 0x7FFF);
-			gu_display_draw_sprite5551(s_hudLine, 512, 8, 0, 260, 480, 8);
-		}
-
-		if (ui.paused) {
-			hud_clear_line();
-			hud_draw_text(16, "PAUSED", 0x03FF);
-			gu_display_draw_sprite5551(s_hudLine, 512, 8, 0, 16, 480, 8);
-			hud_clear_line();
-			hud_draw_text(16, "TRI stacked  SQR swap  CIR top  X bot", 0x7FFF);
-			gu_display_draw_sprite5551(s_hudLine, 512, 8, 0, 28, 480, 8);
-			hud_clear_line();
-			hud_draw_text(16, "START resume  SELECT mute  L/R skip  TRI+SQR 3D", 0x7FFF);
-			gu_display_draw_sprite5551(s_hudLine, 512, 8, 0, 40, 480, 8);
-		}
-
-		hud_build_cursor();
-		gu_display_draw_sprite5551(s_cursorTex, 16, 8, ui.cursorX - 3, ui.cursorY - 3, 7, 7);
-		gu_display_end_frame();
+	if (!r.w)
 		return;
+	if (vram)
+		gu_display_draw_vram(vram, r.x, r.y, r.w, r.h, smooth);
+	else
+		gu_display_draw_screen(ram, r.x, r.y, r.w, r.h, smooth);
+}
+
+static void present(const PspNdsFrame &frame, const UiConfig &cfg, const PadState &pad, bool stylus, const char *status)
+{
+	if (!frame.top || !frame.bottom)
+		return;
+	UiRect at[2];
+	ui_place_screens(cfg, stylus, at);
+	gu_display_begin_frame();
+	draw_screen(frame.top, frame.vramTop, at[0], cfg.smooth != 0);
+	draw_screen(frame.bottom, frame.vramBottom, at[1], cfg.smooth != 0);
+	if (status[0]) {
+		hud_clear_line();
+		hud_draw_plate(status);
+		hud_draw_text(4, status, 0x7FFF);
+		gu_display_draw_sprite5551(s_hudLine, 512, 8, 0, 264, 480, 8);
 	}
-
-	clear_fb(fb, 0x0000);
-	if (top && bot) {
-		if (ui.layout == LAYOUT_TOP) {
-			blit_screen(fb, BUF_WIDTH, 112, 40, top);
-		} else if (ui.layout == LAYOUT_BOTTOM) {
-			blit_screen(fb, BUF_WIDTH, 112, 40, bot);
-		} else {
-			blit_screen(fb, BUF_WIDTH, 0, 0, top);
-			blit_screen(fb, BUF_WIDTH, 224, 80, bot);
-		}
+	const UiRect &touch = at[1];
+	const bool show = cfg.pointer == UI_POINTER_ALWAYS || (cfg.pointer == UI_POINTER_USED && pad.idleUs < 1500000);
+	if (touch.w && show) {
+		hud_build_cursor();
+		gu_display_draw_sprite5551(s_cursorTex, 16, 16,
+			touch.x + (int)(pad.x * touch.w / 256.0f) - 5, touch.y + (int)(pad.y * touch.h / 192.0f) - 5, 11, 11);
 	}
-
-	if (ui.hud)
-		draw_text(fb, 4, 260, overlay, 0xFFFF);
-
-	if (ui.paused) {
-		draw_text(fb, 16, 16, "PAUSED", 0xFFE0);
-		draw_text(fb, 16, 28, "TRI stacked  SQR swap  CIR top  X bot", 0xFFFF);
-		draw_text(fb, 16, 40, "START resume  SELECT mute  L/R skip", 0xFFFF);
-		draw_text(fb, 16, 52, pspnds_3d_renderer() == PSPNDS_3D_GE ? "3D on GPU" : pspnds_3d_renderer() ? "3D software" : "3D off", 0xFFFF);
-	}
-
-	draw_cursor(fb, ui.cursorX, ui.cursorY);
-	sceKernelDcacheWritebackAll();
-	sceDisplaySetFrameBuf(fb, BUF_WIDTH, PSP_DISPLAY_PIXEL_FORMAT_565, PSP_DISPLAY_SETBUF_NEXTFRAME);
-	sceDisplayWaitVblankStart();
+	gu_display_end_frame();
 }
 
 static bool file_present(const char *path)
@@ -682,6 +587,23 @@ static void run_hwbench(uint16_t *fb)
 	sceKernelDelayThread(3 * 1000 * 1000);
 }
 
+// One DS frame at 59.83 a second.
+static const SceInt64 kFrameUs = 16715;
+
+static void write_status(const UiConfig &cfg, int fps, int shown, size_t freeRam, char *out, size_t size)
+{
+	out[0] = 0;
+	if (cfg.status == UI_STATUS_SPEED) {
+		snprintf(out, size, "%d FPS", fps);
+	} else if (cfg.status == UI_STATUS_FULL) {
+		const int battery = scePowerIsBatteryExist() ? scePowerGetBatteryLifePercent() : -1;
+		int n = snprintf(out, size, "%d FPS  shown %d", fps, shown);
+		if (battery >= 0)
+			n += snprintf(out + n, size - n, "  battery %d%%", battery);
+		snprintf(out + n, size - n, "  free %u KB", (unsigned)(freeRam / 1024));
+	}
+}
+
 int main(int argc, char **argv)
 {
 	setup_callbacks();
@@ -692,7 +614,6 @@ int main(int argc, char **argv)
 	uint16_t *fb = (uint16_t *)(0x44000000);
 	sceDisplaySetMode(0, SCR_WIDTH, SCR_HEIGHT);
 	sceDisplaySetFrameBuf(fb, BUF_WIDTH, PSP_DISPLAY_PIXEL_FORMAT_565, PSP_DISPLAY_SETBUF_NEXTFRAME);
-	ui_set_framebuffer(fb);
 
 	if (bench_requested()) {
 		run_hwbench(fb);
@@ -711,45 +632,53 @@ int main(int argc, char **argv)
 	UiConfig cfg;
 	ui_config_load(&cfg);
 	RomEntry *roms = s_roms;
-	int romCount = scan_roms(roms, MAX_ROMS);
+	const int romCount = scan_roms(roms, MAX_ROMS);
 	const bool argvRom = (argc > 1 && argv[1] && strlen(argv[1]) > 4 &&
 		!strcasecmp(argv[1] + strlen(argv[1]) - 4, ".nds"));
-	const bool oneShot = argvRom || autoload_requested();
+	const bool oneShot = argvRom || (autoload_requested() && romCount > 0);
 
-	while (s_running) {
+	RomEntry *chosen = 0; // in the library, or null for a game from the command line
+	bool again = false;   // the game was reset
+	while (pspnds_running) {
 		char romPath[512] = {};
-		const RomEntry *chosen = 0;
 		if (argvRom) {
 			snprintf(romPath, sizeof(romPath), "%s", argv[1]);
-		} else if (oneShot && romCount > 0) {
-			chosen = &roms[0];
-			snprintf(romPath, sizeof(romPath), "%s", chosen->path);
 		} else {
-			int choice = ui_run_browser(roms, romCount, &cfg);
-			if (choice < 0) {
-				sceKernelExitGame();
-				return 0;
+			if (oneShot) {
+				chosen = &roms[0];
+			} else if (!again) {
+				const int choice = ui_run_browser(roms, romCount, &cfg);
+				if (choice < 0)
+					break;
+				chosen = &roms[choice];
 			}
-			chosen = &roms[choice];
 			snprintf(romPath, sizeof(romPath), "%s", chosen->path);
 		}
-
-		uint32_t romSize = 0;
-		if (!rom_pager_probe(romPath, &romSize)) {
-			ui_draw_message("Cannot open ROM", romPath);
-			wait_for_exit();
-			return 0;
-		}
+		again = false;
 
 		RomEntry loading = {};
-		if (chosen)
+		if (chosen) {
 			loading = *chosen;
-		else {
+		} else {
 			snprintf(loading.path, sizeof(loading.path), "%s", romPath);
 			snprintf(loading.name, sizeof(loading.name), "%s", romPath);
 			rom_browser_load_meta(&loading);
 		}
-		ui_draw_loading(&loading, "Reading cartridge");
+
+		uint32_t romSize = 0;
+		if (!rom_pager_probe(romPath, &romSize)) {
+			ui_run_message(cfg, "Cannot open this game", romPath);
+			if (oneShot)
+				break;
+			continue;
+		}
+		if (!rom_browser_valid(romPath)) {
+			ui_run_message(cfg, "This is not a complete DS game", "The file may be damaged, cut short, or still zipped.");
+			if (oneShot)
+				break;
+			continue;
+		}
+		ui_draw_loading(cfg, &loading, "Starting");
 
 		char saveDir[512];
 		save_dir_for(romPath, saveDir, sizeof(saveDir));
@@ -757,192 +686,114 @@ int main(int argc, char **argv)
 		printf("PSPNDS: init rom=%s size=%u save=%s\n", romPath, romSize, saveDir);
 		// Start in the chosen renderer instead of building the default one first.
 		pspnds_set_3d_renderer(cfg.renderer3d);
-		ui_draw_loading(&loading, "Starting DS core");
+		pspnds_set_options(cfg.options);
 		if (!pspnds_init(romPath, saveDir)) {
-			ui_draw_message("Init failed", pspnds_last_error());
-			wait_for_exit();
-			return 0;
+			ui_run_message(cfg, "This game did not start", pspnds_last_error());
+			if (oneShot)
+				break;
+			continue;
 		}
 
 		if (!gu_display_ready())
 			gu_display_init();
-		fb = gu_display_framebuffer();
-		ui_set_framebuffer(fb);
+		apply_ui_config(cfg);
 
-
-		UiState ui = {};
-		apply_ui_config(cfg, ui);
-		ui.cursorX = 320;
-		ui.cursorY = 160;
-		ui.freeRam = pspnds_free_ram();
-
-		SceCtrlData pad, prev = {};
+		PadState padState;
+		pad_reset(&padState);
+		int frames = 0, fps = 0, shownFps = 0;
+		bool dumped = false;
+		size_t freeRam = pspnds_free_ram();
+		char status[96] = "";
+		SceCtrlData pad;
 		u32 lastTick = sceKernelGetSystemTimeLow();
-		int fpsFrames = 0;
-		size_t peakUsedHint = 0;
-		int menuHold = 0;
+		int fpsFrames = 0, shownFrames = 0;
+		size_t lowestRam = freeRam;
 		const SceInt64 runStart = sceKernelGetSystemTimeWide();
 		gu_wait_us = 0;
-		bool selectHeld = false;
-		bool selectUsed = false;
-		int selectPulse = 0;
-		bool quitToList = false;
+		SceInt64 due = runStart; // when the next DS frame should start
+		int skipped = 0;
+		bool wasFast = false;
+		UiPauseResult result = UI_PAUSE_RESUME;
 
-		while (s_running) {
-			sceCtrlReadBufferPositive(&pad, 1);
-			unsigned pressed = pad.Buttons & ~prev.Buttons;
-			prev = pad;
+		while (pspnds_running) {
+			// Reading would wait for the next screen refresh, which keeps a late game late.
+			sceCtrlPeekBufferPositive(&pad, 1);
+			PadResult input;
+			pad_map(cfg, pad, sceKernelGetSystemTimeLow(), &padState, &input);
 
-			bool chord = (pad.Buttons & PSP_CTRL_START) && (pad.Buttons & PSP_CTRL_SELECT);
-			if (chord)
-				menuHold++;
-			else
-				menuHold = 0;
-
-			bool openMenu = (pressed & PSP_CTRL_HOME) || (chord && menuHold == 15);
-			if (chord && menuHold == 90) {
-				quitToList = true;
-				break;
-			}
-
-			if (openMenu) {
-				UiPlayState play = {};
-				play.layout = ui.layout;
-				play.cursorX = ui.cursorX;
-				play.cursorY = ui.cursorY;
-				play.frames = ui.frames;
-				play.fps = ui.fps;
-				play.freeRam = ui.freeRam;
-				play.frameskip = s_frameskip;
-				play.adaptive = s_adaptiveSkip ? 1 : 0;
-				play.hud = cfg.hud;
+			if (input.menu) {
 				pspnds_frame_to_ram();
 				me_audio_clear();
-				int result = ui_run_pause(pspnds_frame(), &play, &cfg, loading.title);
-				ui.layout = (Layout)cfg.layout;
-				s_frameskip = cfg.frameskip;
-				s_adaptiveSkip = cfg.adaptive != 0;
-				// Changing the renderer rebuilds it, so skip that when nothing changed.
-				if (cfg.renderer3d != pspnds_3d_renderer())
-					pspnds_set_3d_renderer(cfg.renderer3d);
-				pspnds_set_2d_gpu(cfg.renderer2d != 0);
-				pspnds_set_audio_mute(cfg.mute != 0);
+				result = (UiPauseResult)ui_run_pause(pspnds_frame(), &cfg, loading.title);
 				ui_config_save(&cfg);
-				ui_set_framebuffer(fb);
-				if (result == UI_PAUSE_QUIT_LIST) {
-					quitToList = true;
+				if (result != UI_PAUSE_RESUME)
 					break;
-				}
-				if (result == UI_PAUSE_EXIT) {
-					s_running = 0;
-					break;
-				}
-				sceCtrlReadBufferPositive(&prev, 1);
-				selectHeld = false;
-				selectPulse = 0;
+				apply_ui_config(cfg);
+				padState.blocked = ~0u;
+				padState.menuUs = 0;
+				padState.lastUs = 0;
+				due = sceKernelGetSystemTimeWide();
+				// Time in the menu is not game time.
+				lastTick = sceKernelGetSystemTimeLow();
+				fpsFrames = shownFrames = 0;
+				status[0] = 0;
 				continue;
 			}
-
-			PspNdsPad nds = {};
-			const int stickX = ((int)pad.Lx - 128) / 24;
-			const int stickY = ((int)pad.Ly - 128) / 24;
-			bool stylusMode = (pad.Buttons & PSP_CTRL_SELECT) != 0 && !chord;
-
-			// Holding Select turns the pad into a stylus. Tapping it without
-			// using the stylus or the menu chord presses the DS Select button.
-			if (pad.Buttons & PSP_CTRL_SELECT) {
-				if (!selectHeld)
-					selectUsed = false;
-				selectHeld = true;
-				if (chord || stickX || stickY || (pad.Buttons & ~PSP_CTRL_SELECT & 0xFFFF))
-					selectUsed = true;
-			} else {
-				if (selectHeld && !selectUsed)
-					selectPulse = 4;
-				selectHeld = false;
-			}
-			if (selectPulse > 0) {
-				nds.select = true;
-				selectPulse--;
+			if (input.swap)
+				cfg.mainScreen ^= 1;
+			if (input.fast != wasFast) {
+				wasFast = input.fast;
+				me_audio_mute(wasFast || cfg.mute);
 			}
 
-			if (!stylusMode) {
-				nds.up = (pad.Buttons & PSP_CTRL_UP) || stickY <= -2;
-				nds.down = (pad.Buttons & PSP_CTRL_DOWN) || stickY >= 2;
-				nds.left = (pad.Buttons & PSP_CTRL_LEFT) || stickX <= -2;
-				nds.right = (pad.Buttons & PSP_CTRL_RIGHT) || stickX >= 2;
-			} else {
-				ui.cursorX += stickX;
-				ui.cursorY += stickY;
-				if (ui.layout == LAYOUT_BOTTOM || ui.layout == LAYOUT_TOP) {
-					if (ui.cursorX < 112) ui.cursorX = 112;
-					if (ui.cursorX > 367) ui.cursorX = 367;
-					if (ui.cursorY < 40) ui.cursorY = 40;
-					if (ui.cursorY > 231) ui.cursorY = 231;
-					nds.touchX = (uint16_t)(ui.cursorX - 112);
-					nds.touchY = (uint16_t)(ui.cursorY - 40);
-				} else {
-					int originX = (ui.layout == LAYOUT_SWAPPED) ? 0 : 224;
-					int originY = (ui.layout == LAYOUT_SWAPPED) ? 0 : 80;
-					if (ui.layout == LAYOUT_SWAPPED) {
-						if (ui.cursorX < 0) ui.cursorX = 0;
-						if (ui.cursorX > 255) ui.cursorX = 255;
-						if (ui.cursorY < 0) ui.cursorY = 0;
-						if (ui.cursorY > 191) ui.cursorY = 191;
-					} else {
-						if (ui.cursorX < 224) ui.cursorX = 224;
-						if (ui.cursorX > 479) ui.cursorX = 479;
-						if (ui.cursorY < 80) ui.cursorY = 80;
-						if (ui.cursorY > 271) ui.cursorY = 271;
-					}
-					nds.touchX = (uint16_t)(ui.cursorX - originX);
-					nds.touchY = (uint16_t)(ui.cursorY - originY);
-				}
-				if (nds.touchX > 255) nds.touchX = 255;
-				if (nds.touchY > 191) nds.touchY = 191;
-				nds.touch = (pad.Buttons & PSP_CTRL_CROSS) != 0;
-			}
-
-			nds.start = (pad.Buttons & PSP_CTRL_START) && !chord;
-			nds.a = pad.Buttons & PSP_CTRL_CIRCLE;
-			nds.b = !stylusMode && (pad.Buttons & PSP_CTRL_CROSS);
-			nds.x = pad.Buttons & PSP_CTRL_TRIANGLE;
-			nds.y = pad.Buttons & PSP_CTRL_SQUARE;
-			nds.l = pad.Buttons & PSP_CTRL_LTRIGGER;
-			nds.r = pad.Buttons & PSP_CTRL_RTRIGGER;
-
-			if (ui.frames == 0)
+			if (frames == 0)
 				printf("PSPNDS: first frame\n");
-			bool skip = ui.frames >= 30 && s_frameskip > 0 && (ui.frames % (s_frameskip + 1)) != 0;
+			const SceInt64 late = sceKernelGetSystemTimeWide() - due;
+			bool skip = false;
+			if (frames >= 30) {
+				if (input.fast)
+					skip = skipped < 3;
+				else if (cfg.frameskip && skipped < cfg.frameskip)
+					skip = !cfg.adaptive || late > kFrameUs;
+			}
+			skipped = skip ? skipped + 1 : 0;
 			pspnds_set_frameskip(skip);
-			pspnds_run_frame(nds);
+			pspnds_run_frame(input.nds);
 
 			if (!skip) {
 				u32 presentStart = sceKernelGetSystemTimeLow();
-				present(pspnds_frame(), ui, fb);
+				present(pspnds_frame(), cfg, padState, input.stylus, status);
 				s_presentUs += sceKernelGetSystemTimeLow() - presentStart;
+				shownFrames++;
 			}
 
-			ui.frames++;
+			// Hold the DS to its own speed. Time lost beyond a few frames is given up.
+			due += kFrameUs;
+			const SceInt64 left = due - sceKernelGetSystemTimeWide();
+			if (input.fast || left < -4 * kFrameUs)
+				due = sceKernelGetSystemTimeWide() - (input.fast ? 0 : 4 * kFrameUs);
+			else if (left > 0 && !debugFiles)
+				sceKernelDelayThread((SceUInt)left);
+
+			frames++;
 			fpsFrames++;
 			u32 now = sceKernelGetSystemTimeLow();
 			if (now - lastTick >= 1000000) {
-				ui.fps = fpsFrames;
-				fpsFrames = 0;
+				const unsigned span = now - lastTick;
+				fps = (int)((fpsFrames * 1000000ull + span / 2) / span);
+				shownFps = (int)((shownFrames * 1000000ull + span / 2) / span);
+				fpsFrames = shownFrames = 0;
 				lastTick = now;
-				ui.freeRam = pspnds_free_ram();
-				if (s_adaptiveSkip && ui.frames >= 30) {
-					if (ui.fps < 25 && s_frameskip < 3)
-						s_frameskip++;
-					else if (ui.fps > 45 && s_frameskip > 1)
-						s_frameskip--;
-				}
+				freeRam = pspnds_free_ram();
+				if (freeRam < lowestRam)
+					lowestRam = freeRam;
+				write_status(cfg, fps, shownFps, freeRam, status, sizeof(status));
 				unsigned cpuUs = 0, spuUs = 0, gpu2dUs = 0, gpu3dUs = 0, jitCompiled = 0, jitInterpreted = 0, profFrames = 0;
 				pspnds_profile_snapshot_ex(&cpuUs, &spuUs, &gpu2dUs, &gpu3dUs, &jitCompiled, &jitInterpreted, &profFrames);
 				FILE *prof = debugFiles ? fopen("pspnds-profile.txt", "w") : NULL;
 				if (prof) {
 					fprintf(prof, "rom=%s fps=%d skip=%d adaptive=%d frames=%u cpu_us=%u gpu2d_us=%u gpu3d_us=%u spu_us=%u present_us=%u jit_compiled=%u jit_interpreted=%u 3d=%d bios=%s free=%u\n",
-						romPath, ui.fps, s_frameskip, s_adaptiveSkip ? 1 : 0, profFrames,
+						romPath, fps, cfg.frameskip, cfg.adaptive, profFrames,
 						cpuUs, gpu2dUs, gpu3dUs, spuUs, s_presentUs, jitCompiled, jitInterpreted,
 						pspnds_3d_renderer(),
 						pspnds_bios_mode_name(), (unsigned)pspnds_free_ram());
@@ -951,17 +802,13 @@ int main(int argc, char **argv)
 				s_presentUs = 0;
 			}
 
-			size_t freeRam = ui.freeRam;
-			if (peakUsedHint == 0 || freeRam < peakUsedHint)
-				peakUsedHint = freeRam;
-
-			if (debugFiles && !ui.dumped && ui.frames >= debugFrame) {
+			if (debugFiles && !dumped && frames >= debugFrame) {
 				pspnds_dump_frames("frame_top.ppm", "frame_bot.ppm");
 				FILE *log = fopen("pspnds-baseline.txt", "w");
 				if (log) {
 					fprintf(log, "rom=%s size=%u frames=%d fps=%d free=%u minfree=%u cache=%u hits=%u misses=%u cpu=%s jit=%s audio=%s arm9=%08x arm7=%08x state=%08x run_ms=%u idle9=%u idle7=%u code=%u resets=%u ge_wait_us=%u\n",
-						romPath, romSize, ui.frames, ui.fps,
-						(unsigned)pspnds_probe_free_ram(), (unsigned)peakUsedHint,
+						romPath, romSize, frames, fps,
+						(unsigned)pspnds_probe_free_ram(), (unsigned)lowestRam,
 						(unsigned)rom_pager_cached_bytes(),
 						rom_pager_hits(), rom_pager_misses(),
 						pspnds_cpu_mode_name(), mips_jit_status(),
@@ -973,15 +820,15 @@ int main(int argc, char **argv)
 						gu_wait_us);
 					fclose(log);
 				}
-				ui.dumped = true;
+				dumped = true;
 			}
 
-			if (debugFiles && ui.frames == 90) {
+			if (debugFiles && frames == 90) {
 				op_hist_dump("pspnds-hist.txt");
 				FILE *log = fopen("pspnds-perf.txt", "w");
 				if (log) {
 					fprintf(log, "rom=%s frames=%d fps=%d skip=%d adaptive=%d audio=%s cpu=%s 3d=%d bios=%s free=%u cache=%u\n",
-						romPath, ui.frames, ui.fps, s_frameskip, s_adaptiveSkip ? 1 : 0,
+						romPath, frames, fps, cfg.frameskip, cfg.adaptive,
 						pspnds_audio_muted() ? "muted" : pspnds_audio_backend_name(),
 						pspnds_cpu_mode_name(), pspnds_3d_renderer(),
 						pspnds_bios_mode_name(), (unsigned)pspnds_probe_free_ram(),
@@ -992,20 +839,14 @@ int main(int argc, char **argv)
 		}
 
 		pspnds_shutdown();
-		rom_browser_refresh_save(&loading);
-		if (chosen) {
-			for (int i = 0; i < romCount; i++) {
-				if (!strcmp(roms[i].path, chosen->path))
-					rom_browser_refresh_save(&roms[i]);
-			}
-		}
-		fb = (uint16_t *)(0x44000000);
-		ui_set_framebuffer(fb);
-		if (oneShot || !quitToList)
+		if (chosen)
+			rom_browser_refresh_save(chosen);
+		again = result == UI_PAUSE_RESET;
+		if (result == UI_PAUSE_EXIT || (oneShot && !again))
 			break;
-		romCount = scan_roms(roms, MAX_ROMS);
 	}
 
+	ui_config_save(&cfg);
 	me_worker_shutdown();
 	mips_jit_shutdown();
 	if (gu_display_ready())
