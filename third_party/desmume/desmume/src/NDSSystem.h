@@ -194,6 +194,10 @@ void emu_halt(EmuHaltReasonCode reasonCode, NDSErrorTag errorTag);
 
 extern u64 nds_timer;
 void NDS_Reschedule();
+// Set by whatever starts, stops or moves a scheduled event other than the display one,
+// so the scheduler only looks through all of them when one can have changed.
+extern bool nds_events_changed;
+const bool *nds_reschedule_flag();
 void NDS_RescheduleGXFIFO(u32 cost);
 void NDS_RescheduleDMA();
 void NDS_RescheduleReadSlot1(int procnum, int size);

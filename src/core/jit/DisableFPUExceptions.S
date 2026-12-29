@@ -53,7 +53,9 @@ set_sub_flags:
 
     # V
     XOR $10, $4, $5       
-    XOR $11, $2, $5 
+    # Overflow when the operands differ in sign and the result left the sign
+    # of the left operand.
+    XOR $11, $2, $4
     AND $10, $11, $10      
     SRL $8, $10, 31
     JR   $31           

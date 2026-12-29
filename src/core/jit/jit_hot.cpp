@@ -28,19 +28,17 @@ static u32 finish_hot(u32 execute)
 }
 
 template<int PROCNUM>
-static u32 hot_arm_fetch()
+FORCEINLINE void hot_arm_begin(u32 i, u32 pc)
 {
-	u32 i = _MMU_read32<PROCNUM, MMU_AT_CODE>(ARMPROC.instruct_adr);
 	ARMPROC.instruction = i;
-	ARMPROC.next_instruction = ARMPROC.instruct_adr + 4;
-	ARMPROC.R[15] = ARMPROC.instruct_adr + 8;
-	return i;
+	ARMPROC.next_instruction = pc + 4;
+	ARMPROC.R[15] = pc + 8;
 }
 
 template<int PROCNUM>
-static u32 hot_arm_b()
+static u32 hot_arm_b(u32 i, u32 pc)
 {
-	u32 i = hot_arm_fetch<PROCNUM>();
+	hot_arm_begin<PROCNUM>(i, pc);
 	u32 execute = 1;
 	if (CONDITION(i) == 0xE || TEST_COND(CONDITION(i), CODE(i), ARMPROC.CPSR)) {
 		u32 off = ((s32)i << 8) >> 8;
@@ -57,9 +55,9 @@ static u32 hot_arm_b()
 }
 
 template<int PROCNUM>
-static u32 hot_arm_bl()
+static u32 hot_arm_bl(u32 i, u32 pc)
 {
-	u32 i = hot_arm_fetch<PROCNUM>();
+	hot_arm_begin<PROCNUM>(i, pc);
 	u32 execute = 1;
 	if (CONDITION(i) == 0xE || TEST_COND(CONDITION(i), CODE(i), ARMPROC.CPSR)) {
 		u32 off = ((s32)i << 8) >> 8;
@@ -77,19 +75,51 @@ static u32 hot_arm_bl()
 }
 
 template<int PROCNUM>
-static u32 hot_arm_cmp_tst()
+static u32 hot_arm_cmp_tst(u32 i, u32 pc)
 {
-	u32 i = hot_arm_fetch<PROCNUM>();
+	hot_arm_begin<PROCNUM>(i, pc);
 	u32 execute = 1;
 	if (CONDITION(i) == 0xE || TEST_COND(CONDITION(i), CODE(i), ARMPROC.CPSR))
 		execute = arm_instructions_set[PROCNUM][INSTRUCTION_INDEX(i)](i);
 	return finish_hot<PROCNUM, 0>(execute);
 }
 
-template<int PROCNUM>
-static u32 hot_arm_bx()
+// CMP and TST with an immediate or a plain register, the most common flag tests.
+template<int PROCNUM, bool IMM>
+static u32 hot_arm_cmp(u32 i, u32 pc)
 {
-	u32 i = hot_arm_fetch<PROCNUM>();
+	hot_arm_begin<PROCNUM>(i, pc);
+	u32 cpsr = ARMPROC.CPSR.val;
+	if (CONDITION(i) == 0xE || TEST_COND(CONDITION(i), CODE(i), ARMPROC.CPSR)) {
+		const u32 a = ARMPROC.R[(i >> 16) & 0xF];
+		const u32 b = IMM ? ROR(i & 0xFF, (i >> 7) & 0x1E) : ARMPROC.R[i & 0xF];
+		const u32 r = a - b;
+		cpsr = (cpsr & 0x0FFFFFFF) | (r & 0x80000000) | ((u32)(r == 0) << 30)
+			| ((u32)(a >= b) << 29) | ((((a ^ b) & (a ^ r)) >> 31) << 28);
+		ARMPROC.CPSR.val = cpsr;
+	}
+	return finish_hot<PROCNUM, 0>(1);
+}
+
+template<int PROCNUM, bool IMM>
+static u32 hot_arm_tst(u32 i, u32 pc)
+{
+	hot_arm_begin<PROCNUM>(i, pc);
+	if (CONDITION(i) == 0xE || TEST_COND(CONDITION(i), CODE(i), ARMPROC.CPSR)) {
+		const u32 b = IMM ? ROR(i & 0xFF, (i >> 7) & 0x1E) : ARMPROC.R[i & 0xF];
+		const u32 r = ARMPROC.R[(i >> 16) & 0xF] & b;
+		u32 cpsr = (ARMPROC.CPSR.val & 0x3FFFFFFF) | (r & 0x80000000) | ((u32)(r == 0) << 30);
+		if (IMM && (i & 0xF00))
+			cpsr = (cpsr & ~(1u << 29)) | ((b >> 31) << 29);
+		ARMPROC.CPSR.val = cpsr;
+	}
+	return finish_hot<PROCNUM, 0>(1);
+}
+
+template<int PROCNUM>
+static u32 hot_arm_bx(u32 i, u32 pc)
+{
+	hot_arm_begin<PROCNUM>(i, pc);
 	u32 execute = 1;
 	if (CONDITION(i) == 0xE || TEST_COND(CONDITION(i), CODE(i), ARMPROC.CPSR)) {
 		u32 tmp = ARMPROC.R[i & 0xF];
@@ -234,9 +264,9 @@ static u32 hot_arm_interp_exec(u32 i)
 }
 
 template<int PROCNUM>
-static u32 hot_arm_alu()
+static u32 hot_arm_alu(u32 i, u32 pc)
 {
-	u32 i = hot_arm_fetch<PROCNUM>();
+	hot_arm_begin<PROCNUM>(i, pc);
 	u32 execute = 1;
 	if (CONDITION(i) == 0xE || TEST_COND(CONDITION(i), CODE(i), ARMPROC.CPSR)) {
 		u32 op = (i >> 21) & 0xF;
@@ -391,9 +421,9 @@ static int hot_arm_alu_interprets(u32 opcode)
 }
 
 template<int PROCNUM>
-static u32 hot_arm_ldmia()
+static u32 hot_arm_ldmia(u32 i, u32 pc)
 {
-	u32 i = hot_arm_fetch<PROCNUM>();
+	hot_arm_begin<PROCNUM>(i, pc);
 	u32 execute = 1;
 	if (CONDITION(i) == 0xE || TEST_COND(CONDITION(i), CODE(i), ARMPROC.CPSR)) {
 		u32 c = 0;
@@ -436,9 +466,9 @@ static u32 hot_arm_ldmia()
 }
 
 template<int PROCNUM>
-static u32 hot_arm_stmia()
+static u32 hot_arm_stmia(u32 i, u32 pc)
 {
-	u32 i = hot_arm_fetch<PROCNUM>();
+	hot_arm_begin<PROCNUM>(i, pc);
 	u32 execute = 1;
 	if (CONDITION(i) == 0xE || TEST_COND(CONDITION(i), CODE(i), ARMPROC.CPSR)) {
 		u32 c = 0;
@@ -459,9 +489,9 @@ static u32 hot_arm_stmia()
 }
 
 template<int PROCNUM>
-static u32 hot_arm_ldmdb()
+static u32 hot_arm_ldmdb(u32 i, u32 pc)
 {
-	u32 i = hot_arm_fetch<PROCNUM>();
+	hot_arm_begin<PROCNUM>(i, pc);
 	u32 execute = 1;
 	if (CONDITION(i) == 0xE || TEST_COND(CONDITION(i), CODE(i), ARMPROC.CPSR)) {
 		u32 c = 0;
@@ -501,9 +531,9 @@ static u32 hot_arm_ldmdb()
 }
 
 template<int PROCNUM>
-static u32 hot_arm_stmdb()
+static u32 hot_arm_stmdb(u32 i, u32 pc)
 {
-	u32 i = hot_arm_fetch<PROCNUM>();
+	hot_arm_begin<PROCNUM>(i, pc);
 	u32 execute = 1;
 	if (CONDITION(i) == 0xE || TEST_COND(CONDITION(i), CODE(i), ARMPROC.CPSR)) {
 		u32 c = 0;
@@ -524,27 +554,25 @@ static u32 hot_arm_stmdb()
 }
 
 template<int PROCNUM>
-static u32 hot_thumb_bl_setup()
+static void hot_thumb_begin(u32 i, u32 pc)
 {
-	u32 i = _MMU_read16<PROCNUM, MMU_AT_CODE>(ARMPROC.instruct_adr);
 	ARMPROC.instruction = i;
-	ARMPROC.next_instruction = ARMPROC.instruct_adr + 2;
-	ARMPROC.R[15] = ARMPROC.instruct_adr + 4;
-	return i;
+	ARMPROC.next_instruction = pc + 2;
+	ARMPROC.R[15] = pc + 4;
 }
 
 template<int PROCNUM>
-static u32 hot_thumb_bl10()
+static u32 hot_thumb_bl10(u32 i, u32 pc)
 {
-	u32 i = hot_thumb_bl_setup<PROCNUM>();
+	hot_thumb_begin<PROCNUM>(i, pc);
 	ARMPROC.R[14] = ARMPROC.R[15] + ((((s32)i << 21) >> 21) << 12);
 	return finish_hot<PROCNUM, 1>(1);
 }
 
 template<int PROCNUM>
-static u32 hot_thumb_bl11()
+static u32 hot_thumb_bl11(u32 i, u32 pc)
 {
-	u32 i = hot_thumb_bl_setup<PROCNUM>();
+	hot_thumb_begin<PROCNUM>(i, pc);
 	ARMPROC.R[15] = ARMPROC.R[14] + ((i & 0x7FF) << 1);
 	ARMPROC.R[14] = ARMPROC.next_instruction | 1;
 	ARMPROC.next_instruction = ARMPROC.R[15];
@@ -552,9 +580,9 @@ static u32 hot_thumb_bl11()
 }
 
 template<int PROCNUM>
-static u32 hot_thumb_blx()
+static u32 hot_thumb_blx(u32 i, u32 pc)
 {
-	u32 i = hot_thumb_bl_setup<PROCNUM>();
+	hot_thumb_begin<PROCNUM>(i, pc);
 	ARMPROC.R[15] = (ARMPROC.R[14] + ((i & 0x7FF) << 1)) & 0xFFFFFFFC;
 	ARMPROC.R[14] = ARMPROC.next_instruction | 1;
 	ARMPROC.next_instruction = ARMPROC.R[15];
@@ -563,9 +591,9 @@ static u32 hot_thumb_blx()
 }
 
 template<int PROCNUM>
-static u32 hot_thumb_bx()
+static u32 hot_thumb_bx(u32 i, u32 pc)
 {
-	u32 i = hot_thumb_bl_setup<PROCNUM>();
+	hot_thumb_begin<PROCNUM>(i, pc);
 	u32 rm = ARMPROC.R[(i >> 3) & 0xF];
 	ARMPROC.CPSR.bits.T = rm & 1;
 	ARMPROC.R[15] = rm & (0xFFFFFFFC | ((rm & 1) << 1));
@@ -574,42 +602,42 @@ static u32 hot_thumb_bx()
 }
 
 template<int PROCNUM>
-static u32 hot_thumb_ldr_pcrel()
+static u32 hot_thumb_ldr_pcrel(u32 i, u32 pc)
 {
-	u32 i = hot_thumb_bl_setup<PROCNUM>();
+	hot_thumb_begin<PROCNUM>(i, pc);
 	u32 adr = (ARMPROC.R[15] & 0xFFFFFFFC) + ((i & 0xFF) << 2);
 	ARMPROC.R[(i >> 8) & 7] = _MMU_read32<PROCNUM>(adr & 0xFFFFFFFC);
 	return finish_hot<PROCNUM, 1>(MMU_aluMemAccessCycles<PROCNUM, 32, MMU_AD_READ>(3, adr));
 }
 
-static u32 hot_arm_b_0() { return hot_arm_b<0>(); }
-static u32 hot_arm_b_1() { return hot_arm_b<1>(); }
-static u32 hot_arm_bl_0() { return hot_arm_bl<0>(); }
-static u32 hot_arm_bl_1() { return hot_arm_bl<1>(); }
-static u32 hot_arm_cmp_tst_0() { return hot_arm_cmp_tst<0>(); }
-static u32 hot_arm_cmp_tst_1() { return hot_arm_cmp_tst<1>(); }
-static u32 hot_arm_bx_0() { return hot_arm_bx<0>(); }
-static u32 hot_arm_bx_1() { return hot_arm_bx<1>(); }
-static u32 hot_arm_ldmia_0() { return hot_arm_ldmia<0>(); }
-static u32 hot_arm_ldmia_1() { return hot_arm_ldmia<1>(); }
-static u32 hot_arm_stmia_0() { return hot_arm_stmia<0>(); }
-static u32 hot_arm_stmia_1() { return hot_arm_stmia<1>(); }
-static u32 hot_arm_ldmdb_0() { return hot_arm_ldmdb<0>(); }
-static u32 hot_arm_ldmdb_1() { return hot_arm_ldmdb<1>(); }
-static u32 hot_arm_stmdb_0() { return hot_arm_stmdb<0>(); }
-static u32 hot_arm_stmdb_1() { return hot_arm_stmdb<1>(); }
-static u32 hot_arm_alu_0() { return hot_arm_alu<0>(); }
-static u32 hot_arm_alu_1() { return hot_arm_alu<1>(); }
-static u32 hot_thumb_bl10_0() { return hot_thumb_bl10<0>(); }
-static u32 hot_thumb_bl10_1() { return hot_thumb_bl10<1>(); }
-static u32 hot_thumb_bl11_0() { return hot_thumb_bl11<0>(); }
-static u32 hot_thumb_bl11_1() { return hot_thumb_bl11<1>(); }
-static u32 hot_thumb_blx_0() { return hot_thumb_blx<0>(); }
-static u32 hot_thumb_blx_1() { return hot_thumb_blx<1>(); }
-static u32 hot_thumb_bx_0() { return hot_thumb_bx<0>(); }
-static u32 hot_thumb_bx_1() { return hot_thumb_bx<1>(); }
-static u32 hot_thumb_ldr_pcrel_0() { return hot_thumb_ldr_pcrel<0>(); }
-static u32 hot_thumb_ldr_pcrel_1() { return hot_thumb_ldr_pcrel<1>(); }
+static u32 hot_arm_b_0(u32 i, u32 pc) { return hot_arm_b<0>(i, pc); }
+static u32 hot_arm_b_1(u32 i, u32 pc) { return hot_arm_b<1>(i, pc); }
+static u32 hot_arm_bl_0(u32 i, u32 pc) { return hot_arm_bl<0>(i, pc); }
+static u32 hot_arm_bl_1(u32 i, u32 pc) { return hot_arm_bl<1>(i, pc); }
+static u32 hot_arm_cmp_tst_0(u32 i, u32 pc) { return hot_arm_cmp_tst<0>(i, pc); }
+static u32 hot_arm_cmp_tst_1(u32 i, u32 pc) { return hot_arm_cmp_tst<1>(i, pc); }
+static u32 hot_arm_bx_0(u32 i, u32 pc) { return hot_arm_bx<0>(i, pc); }
+static u32 hot_arm_bx_1(u32 i, u32 pc) { return hot_arm_bx<1>(i, pc); }
+static u32 hot_arm_ldmia_0(u32 i, u32 pc) { return hot_arm_ldmia<0>(i, pc); }
+static u32 hot_arm_ldmia_1(u32 i, u32 pc) { return hot_arm_ldmia<1>(i, pc); }
+static u32 hot_arm_stmia_0(u32 i, u32 pc) { return hot_arm_stmia<0>(i, pc); }
+static u32 hot_arm_stmia_1(u32 i, u32 pc) { return hot_arm_stmia<1>(i, pc); }
+static u32 hot_arm_ldmdb_0(u32 i, u32 pc) { return hot_arm_ldmdb<0>(i, pc); }
+static u32 hot_arm_ldmdb_1(u32 i, u32 pc) { return hot_arm_ldmdb<1>(i, pc); }
+static u32 hot_arm_stmdb_0(u32 i, u32 pc) { return hot_arm_stmdb<0>(i, pc); }
+static u32 hot_arm_stmdb_1(u32 i, u32 pc) { return hot_arm_stmdb<1>(i, pc); }
+static u32 hot_arm_alu_0(u32 i, u32 pc) { return hot_arm_alu<0>(i, pc); }
+static u32 hot_arm_alu_1(u32 i, u32 pc) { return hot_arm_alu<1>(i, pc); }
+static u32 hot_thumb_bl10_0(u32 i, u32 pc) { return hot_thumb_bl10<0>(i, pc); }
+static u32 hot_thumb_bl10_1(u32 i, u32 pc) { return hot_thumb_bl10<1>(i, pc); }
+static u32 hot_thumb_bl11_0(u32 i, u32 pc) { return hot_thumb_bl11<0>(i, pc); }
+static u32 hot_thumb_bl11_1(u32 i, u32 pc) { return hot_thumb_bl11<1>(i, pc); }
+static u32 hot_thumb_blx_0(u32 i, u32 pc) { return hot_thumb_blx<0>(i, pc); }
+static u32 hot_thumb_blx_1(u32 i, u32 pc) { return hot_thumb_blx<1>(i, pc); }
+static u32 hot_thumb_bx_0(u32 i, u32 pc) { return hot_thumb_bx<0>(i, pc); }
+static u32 hot_thumb_bx_1(u32 i, u32 pc) { return hot_thumb_bx<1>(i, pc); }
+static u32 hot_thumb_ldr_pcrel_0(u32 i, u32 pc) { return hot_thumb_ldr_pcrel<0>(i, pc); }
+static u32 hot_thumb_ldr_pcrel_1(u32 i, u32 pc) { return hot_thumb_ldr_pcrel<1>(i, pc); }
 
 ArmJitHotOp arm_jit_hot_op(int proc, int thumb, u32 opcode)
 {
@@ -637,6 +665,14 @@ ArmJitHotOp arm_jit_hot_op(int proc, int thumb, u32 opcode)
 			return proc ? hot_arm_cmp_tst_1 : hot_arm_cmp_tst_0;
 		if ((opcode & 0x0FE000F0) == 0x00200090)
 			return proc ? hot_arm_cmp_tst_1 : hot_arm_cmp_tst_0;
+		if ((opcode & 0x0FF00000) == 0x03500000)
+			return proc ? hot_arm_cmp<1, true> : hot_arm_cmp<0, true>;
+		if ((opcode & 0x0FF00FF0) == 0x01500000)
+			return proc ? hot_arm_cmp<1, false> : hot_arm_cmp<0, false>;
+		if ((opcode & 0x0FF00000) == 0x03100000)
+			return proc ? hot_arm_tst<1, true> : hot_arm_tst<0, true>;
+		if ((opcode & 0x0FF00FF0) == 0x01100000)
+			return proc ? hot_arm_tst<1, false> : hot_arm_tst<0, false>;
 		if ((opcode & 0x0C000000) == 0 && (opcode & (1u << 20))
 			&& !(opcode & (1u << 25)) && (opcode & 0x90) != 0x90) {
 			u32 op = (opcode >> 21) & 0xF;

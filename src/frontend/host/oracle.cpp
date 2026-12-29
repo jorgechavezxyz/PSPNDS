@@ -30,6 +30,7 @@ int main(int argc, char **argv)
 	if (system(cmd) != 0)
 		return 1;
 
+	pspnds_set_fixed_rtc(true);
 	if (!pspnds_init(rom, outDir)) {
 		fprintf(stderr, "init failed: %s\n", pspnds_last_error());
 		return 1;
@@ -53,7 +54,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	printf("oracle frames=%d arm9=%08x arm7=%08x hits=%u misses=%u cache=%u\n", frames, pspnds_arm9_pc(), pspnds_arm7_pc(), rom_pager_hits(), rom_pager_misses(), (unsigned)rom_pager_cached_bytes());
+	printf("oracle frames=%d arm9=%08x arm7=%08x state=%08x hits=%u misses=%u cache=%u\n", frames, pspnds_arm9_pc(), pspnds_arm7_pc(), pspnds_state_hash(), rom_pager_hits(), rom_pager_misses(), (unsigned)rom_pager_cached_bytes());
 	pspnds_shutdown();
 	return 0;
 }

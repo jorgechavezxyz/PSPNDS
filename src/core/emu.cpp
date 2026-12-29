@@ -26,16 +26,22 @@ extern unsigned pspnds_prof_3d_us;
 
 #ifdef PSP
 #include "../frontend/psp/sound.h"
+#include "../frontend/psp/ge_render2d.h"
+#include "../frontend/psp/ge_render3d.h"
 #include "../frontend/psp/me_audio.h"
 #include "../frontend/psp/me_worker.h"
 #include "psp_offload.h"
 #include "psp_mmu.h"
 #include "op_hist.h"
+#include "hw_mark.h"
+#include "jit/idle_skip.h"
 extern "C" unsigned int sceKernelGetSystemTimeLow(void);
 extern "C" int sceIoSync(const char *device, unsigned int unk);
 
 static void pspnds_init_mark(const char *step)
 {
+	if (!pspnds_hw_mark_enabled())
+		return;
 	FILE *f = fopen("pspnds-hwbench.txt", "a");
 	if (!f)
 		f = fopen("ms0:/PSP/GAME/PSPNDS-BENCH/pspnds-hwbench.txt", "a");
@@ -54,6 +60,42 @@ volatile bool execute = false;
 static int s_cfgOffload = -1;
 static int s_cfgArm7 = -1;
 static void pspnds_apply_offload();
+
+static bool file_exists(const char *path);
+
+// Write a number from 1 to 16 into "pspnds-blocksize" to test longer dynarec
+// blocks. Without the file, blocks stay at one instruction.
+static void pspnds_apply_block_size()
+{
+	int ops = 1;
+	FILE *f = fopen("pspnds-blocksize", "r");
+	if (f) {
+		if (fscanf(f, "%d", &ops) != 1)
+			ops = 1;
+		fclose(f);
+	}
+	// The block window is shared state, so only one CPU thread may use it.
+	mips_jit_set_block_size(psp_offload_arm7_parallel() ? 1 : ops);
+	idle_skip_set_enabled(!file_exists("pspnds-noidle"));
+	arm_jit_set_groups(!file_exists("pspnds-nogroup"));
+	arm_jit_set_units(!file_exists("pspnds-nounit"));
+	pspnds_jit_fastmem = !file_exists("pspnds-nofastmem");
+	extern bool pspnds_gxevent;
+	pspnds_gxevent = !file_exists("pspnds-nogxevent");
+	extern bool pspnds_pass_stops, pspnds_time_all;
+	pspnds_pass_stops = !file_exists("pspnds-nopass");
+	pspnds_jit_direct = !file_exists("pspnds-nodirect");
+	extern bool pspnds_jit_short;
+	pspnds_jit_short = !file_exists("pspnds-noshort");
+	extern bool pspnds_jit_bios, pspnds_dma_vram;
+	pspnds_jit_bios = !file_exists("pspnds-nobios");
+	pspnds_dma_vram = !file_exists("pspnds-novram");
+	extern bool pspnds_ge2d_repeat;
+	pspnds_ge2d_repeat = !file_exists("pspnds-norepeat");
+	extern bool pspnds_ge2d_keep_direct;
+	pspnds_ge2d_keep_direct = !file_exists("pspnds-nokeeprows");
+	idle_skip_reset();
+}
 #endif
 
 SoundInterface_struct *SNDCoreList[] = {
@@ -67,6 +109,9 @@ SoundInterface_struct *SNDCoreList[] = {
 GPU3DInterface *core3DList[] = {
 	&gpu3DNull,
 	&gpu3DRasterize,
+#ifdef PSP
+	&gpu3DPspGe,
+#endif
 	NULL
 };
 
@@ -76,7 +121,11 @@ static char s_error[256] = {};
 static char s_saveDir[512] = "./";
 static bool s_inited = false;
 static bool s_jit = false;
-static bool s_3d = true;
+#ifdef PSP
+static int s_3d = PSPNDS_3D_GE;
+#else
+static int s_3d = PSPNDS_3D_SOFTWARE;
+#endif
 static const char *s_biosMode = "freebios";
 static unsigned s_profCpuUs = 0;
 static unsigned s_profSpuUs = 0;
@@ -181,7 +230,7 @@ bool pspnds_init(const char *romPath, const char *saveDir)
 	slot2_Change(NDS_SLOT2_NONE);
 
 	if (file_exists("pspnds-null3d"))
-		s_3d = false;
+		s_3d = PSPNDS_3D_OFF;
 #ifdef PSP
 	op_hist_set_enabled(file_exists("pspnds-hist") ? 1 : 0);
 	pspnds_apply_offload();
@@ -189,9 +238,9 @@ bool pspnds_init(const char *romPath, const char *saveDir)
 #ifdef PSP
 	pspnds_init_mark("softraster-begin");
 #endif
-	if (!s_3d || !GPU->Change3DRendererByID(RENDERID_SOFTRASTERIZER)) {
+	if (!s_3d || !GPU->Change3DRendererByID(s_3d)) {
 		GPU->Change3DRendererByID(RENDERID_NULL);
-		s_3d = false;
+		s_3d = PSPNDS_3D_OFF;
 	}
 #ifdef PSP
 	pspnds_init_mark("softraster-end");
@@ -228,6 +277,7 @@ bool pspnds_init(const char *romPath, const char *saveDir)
 #endif
 	printf("PSPNDS: save dir module=%s battery=%s\n", path.pathToModule, path.pathToBattery);
 #ifdef PSP
+	pspnds_apply_block_size();
 	if (!file_exists("pspnds-interpreter") && pspnds_probe_free_ram() >= 768u * 1024u && mips_jit_init()) {
 		s_jit = true;
 		CommonSettings.use_jit = true;
@@ -252,8 +302,17 @@ void pspnds_shutdown()
 	if (!s_inited)
 		return;
 	execute = false;
+#ifdef PSP
+	ge2d_reset();
+#endif
 	NDS_FreeROM();
 	NDS_DeInit();
+#ifdef PSP
+	// The next ROM decides again whether the dynarec may run.
+	mips_jit_shutdown();
+#endif
+	s_jit = false;
+	CommonSettings.use_jit = false;
 	s_inited = false;
 }
 
@@ -267,14 +326,19 @@ static void pspnds_apply_offload()
 		me_worker_init();
 	psp_offload_set_enabled(wantOffload && me_worker_ready() ? 1 : 0);
 	// ARM7 shares MMU state with ARM9, so keep the interpreter schedule unless
-	// the Media Engine can run it on a second CPU. PPSSPP can force the same
-	// path with pspnds-arm7-parallel.
+	// pspnds-arm7-parallel asks for the experimental second thread.
 	bool arm7Parallel = false;
 	if (s_cfgArm7 >= 0)
 		arm7Parallel = s_cfgArm7 != 0 && psp_offload_ready();
 	else
-		arm7Parallel = wantOffload
-			&& (psp_offload_using_me() || file_exists("pspnds-arm7-parallel"));
+		arm7Parallel = wantOffload && file_exists("pspnds-arm7-parallel");
+#ifndef PSPNDS_ARM7_ON_ME
+	// The Media Engine has its own cache. armcpu_t, nds, and the sequencer are
+	// still cached on both CPUs, so running ARM7 there corrupts shared state.
+	// Build with ARM7_ON_ME=1 to work on it.
+	if (psp_offload_using_me())
+		arm7Parallel = false;
+#endif
 	psp_offload_set_arm7_parallel(arm7Parallel ? 1 : 0);
 	// Media Engine and the main CPU do not share caches. While ARM7 runs on
 	// the ME, both CPUs must see MMU state through the uncached alias.
@@ -297,7 +361,7 @@ void pspnds_configure_offload(int enableOffload, int arm7Parallel)
 #endif
 }
 
-bool pspnds_reconfigure(int enableOffload, int arm7Parallel, int enable3d)
+bool pspnds_reconfigure(int enableOffload, int arm7Parallel, int renderer3d)
 {
 	if (!s_inited)
 		return false;
@@ -308,8 +372,9 @@ bool pspnds_reconfigure(int enableOffload, int arm7Parallel, int enable3d)
 	pspnds_configure_offload(enableOffload, arm7Parallel);
 #ifdef PSP
 	pspnds_apply_offload();
+	pspnds_apply_block_size();
 #endif
-	pspnds_set_3d_enabled(enable3d != 0);
+	pspnds_set_3d_renderer(renderer3d);
 	NDS_Reset();
 	pspnds_set_cpu_jit(s_jit);
 	execute = true;
@@ -361,12 +426,41 @@ bool pspnds_run_frame(const PspNdsPad &pad)
 	s_frame.bottom = info.nativeBuffer16[1];
 	s_frame.width = GPU_FRAMEBUFFER_NATIVE_WIDTH;
 	s_frame.height = GPU_FRAMEBUFFER_NATIVE_HEIGHT;
+#ifdef PSP
+	s_frame.vramTop = ge2d_screen(0);
+	s_frame.vramBottom = ge2d_screen(1);
+#endif
 	return s_frame.top && s_frame.bottom;
 }
 
 const PspNdsFrame &pspnds_frame()
 {
 	return s_frame;
+}
+
+void pspnds_frame_to_ram()
+{
+#ifdef PSP
+	ge2d_read_back();
+#endif
+}
+
+void pspnds_set_2d_gpu(bool enable)
+{
+#ifdef PSP
+	ge2d_set_enabled(enable);
+#else
+	(void)enable;
+#endif
+}
+
+bool pspnds_2d_gpu()
+{
+#ifdef PSP
+	return ge2d_enabled();
+#else
+	return false;
+#endif
 }
 
 static bool write_ppm(const char *path, const uint16_t *src, int w, int h)
@@ -391,6 +485,7 @@ bool pspnds_dump_frames(const char *topPath, const char *bottomPath)
 {
 	if (!s_frame.top || !s_frame.bottom)
 		return false;
+	pspnds_frame_to_ram();
 	return write_ppm(topPath, s_frame.top, s_frame.width, s_frame.height)
 		&& write_ppm(bottomPath, s_frame.bottom, s_frame.width, s_frame.height);
 }
@@ -414,6 +509,40 @@ uint32_t pspnds_arm9_pc()
 uint32_t pspnds_arm7_pc()
 {
 	return NDS_ARM7.instruct_adr;
+}
+
+extern bool pspnds_fixed_rtc;
+
+void pspnds_set_fixed_rtc(bool enable)
+{
+	pspnds_fixed_rtc = enable;
+}
+
+uint32_t pspnds_idle_skipped(int cpu)
+{
+#ifdef PSP
+	const uint64_t whole = cpu ? idle_skip_stats.cycles[1] : idle_skip_stats.cycles[0];
+	return (uint32_t)(whole / 1000);
+#else
+	(void)cpu;
+	return 0;
+#endif
+}
+
+uint32_t pspnds_state_hash()
+{
+	uint32_t h = 2166136261u;
+	const uint32_t *ram = (const uint32_t *)MMU.MAIN_MEM;
+	for (size_t i = 0; i < 4 * 1024 * 1024 / 4; i++)
+		h = (h ^ ram[i]) * 16777619u;
+	const armcpu_t *cpus[2] = { &NDS_ARM9, &NDS_ARM7 };
+	for (int c = 0; c < 2; c++) {
+		// R15 is left out: the dynarec does not keep the prefetch offset in it.
+		for (int i = 0; i < 15; i++)
+			h = (h ^ cpus[c]->R[i]) * 16777619u;
+		h = (h ^ cpus[c]->CPSR.val) * 16777619u;
+	}
+	return h;
 }
 
 static size_t s_freeRam = 0;
@@ -500,18 +629,19 @@ const char *pspnds_audio_backend_name()
 #endif
 }
 
-void pspnds_set_3d_enabled(bool enable)
+// Values match core3DList. The desktop oracle only has the software one.
+void pspnds_set_3d_renderer(int renderer)
 {
-	s_3d = enable;
-	if (!s_inited)
-		return;
-	if (s_3d)
-		GPU->Change3DRendererByID(RENDERID_SOFTRASTERIZER);
-	else
-		GPU->Change3DRendererByID(RENDERID_NULL);
+#ifndef PSP
+	if (renderer == PSPNDS_3D_GE)
+		renderer = PSPNDS_3D_SOFTWARE;
+#endif
+	s_3d = renderer;
+	if (s_inited)
+		GPU->Change3DRendererByID(s_3d);
 }
 
-bool pspnds_3d_enabled()
+int pspnds_3d_renderer()
 {
 	return s_3d;
 }

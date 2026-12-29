@@ -7,7 +7,7 @@
 #include <stdio.h>
 #endif
 
-configured_features my_config = { 16 };
+configured_features my_config = { 1 };
 
 static const char *s_status = "interpreter fallback";
 static bool s_ready = false;
@@ -17,11 +17,21 @@ bool mips_jit_available()
 	return s_ready;
 }
 
+void mips_jit_set_block_size(int ops)
+{
+	if (ops < 1)
+		ops = 1;
+	if (ops > JIT_MAX_BLOCK_OPS)
+		ops = JIT_MAX_BLOCK_OPS;
+	my_config.DynarecBlockSize = ops;
+#ifdef PSP
+	CommonSettings.jit_max_block_size = ops;
+#endif
+}
+
 bool mips_jit_init()
 {
 #ifdef PSP
-	my_config.DynarecBlockSize = 1;
-	CommonSettings.jit_max_block_size = 1;
 	arm_jit_reset(true, true);
 	s_ready = true;
 	s_status = "Xiro MIPS dynarec";

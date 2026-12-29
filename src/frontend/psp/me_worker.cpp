@@ -7,6 +7,10 @@
 #include <stdio.h>
 #include <string.h>
 
+#if defined(PSPNDS_USE_ME)
+#include <me-core-mapper/me-core.h>
+#endif
+
 // Shared Media Engine / worker runtime. Hardware uses me-core. PPSSPP cannot
 // load me-core, so a main-CPU thread is the fallback for the same jobs.
 // ME and the main CPU do not share caches, so handshake fields are accessed
@@ -27,6 +31,9 @@ static bool s_ready = false;
 static bool s_usingMe = false;
 static const char *s_backend = "none";
 static volatile int s_jobTimedOut = 0;
+// Set once a job never came back. The Media Engine may still be running it, so
+// nothing else is handed over and later jobs run on the main CPU.
+static bool s_meHung = false;
 
 static volatile uint32_t *uncached_u32(volatile uint32_t *p)
 {
@@ -107,6 +114,12 @@ static void run_job(bool uncached)
 			fn(param);
 	}
 	store_cmd(ME_JOB_NONE, uncached);
+#if defined(PSPNDS_USE_ME)
+	// The main CPU reads the results as soon as it sees done, so they have to
+	// be in RAM first.
+	if (uncached)
+		meLibDcacheWritebackInvalidateAll();
+#endif
 	store_done(1, uncached);
 }
 
@@ -129,8 +142,6 @@ static int worker_thread(SceSize, void *)
 }
 
 #if defined(PSPNDS_USE_ME)
-#include <me-core-mapper/me-core.h>
-
 static volatile uint32_t s_meReady __attribute__((aligned(64))) = 0;
 static volatile uint32_t s_meStop __attribute__((aligned(64))) = 0;
 
@@ -143,7 +154,6 @@ void meLibOnProcess(void)
 			meLibDcacheWritebackInvalidateAll();
 			meLibIcacheInvalidateAll();
 			run_job(true);
-			meLibDcacheWritebackInvalidateAll();
 		}
 	}
 	*uncached_u32(&s_meReady) = 2;
@@ -163,6 +173,14 @@ static bool try_start_me()
 
 static void submit_job(uint32_t cmd)
 {
+	if (s_meHung) {
+		// run_job() would touch the handshake the hung job still owns.
+		if (cmd == ME_JOB_ARM7)
+			run_arm7_slice(true);
+		else if (s_callFn)
+			s_callFn(s_callParam);
+		return;
+	}
 	store_done(0, s_usingMe);
 	store_cmd(cmd, s_usingMe);
 	if (!s_usingMe)
@@ -171,14 +189,16 @@ static void submit_job(uint32_t cmd)
 
 static void wait_job()
 {
+	if (s_meHung)
+		return;
 	if (s_usingMe) {
 		const unsigned t0 = sceKernelGetSystemTimeLow();
 		while (load_done(true) == 0) {
 			if (sceKernelGetSystemTimeLow() - t0 > 2000000) {
 				s_jobTimedOut = 1;
-				store_done(1, true);
-				store_cmd(ME_JOB_NONE, true);
-				return;
+				s_meHung = true;
+				s_backend = "main CPU (Media Engine hung)";
+				break;
 			}
 		}
 		sceKernelDcacheWritebackInvalidateAll();
@@ -223,7 +243,8 @@ bool me_worker_init()
 		return false;
 	}
 
-	s_thread = sceKernelCreateThread("pspnds_worker", worker_thread, 0x12, 0x10000, 0, 0);
+	s_thread = sceKernelCreateThread("pspnds_worker", worker_thread, 0x12, 0x10000,
+		PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU, 0);
 	if (s_thread < 0) {
 		s_running = 0;
 		s_backend = "none";

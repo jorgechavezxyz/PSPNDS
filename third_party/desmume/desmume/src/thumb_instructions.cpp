@@ -537,7 +537,7 @@ TEMPLATE static  u32 DESMUME_FASTCALL OP_NEG(const u32 i)
 {
 	u32 Rm = cpu->R[REG_NUM(i, 3)];
 
-	cpu->R[REG_NUM(i, 0)] = (u32)((s32)0 - (s32)Rm);
+	cpu->R[REG_NUM(i, 0)] = 0u - Rm;
 	
 	cpu->CPSR.bits.N = BIT31(cpu->R[REG_NUM(i, 0)]);
 	cpu->CPSR.bits.Z = (cpu->R[REG_NUM(i, 0)] == 0);

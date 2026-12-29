@@ -177,6 +177,10 @@ MMU_struct_new MMU_new;
 MMU_struct_timing MMU_timing;
 #endif
 
+#ifdef PSP
+#include "../../../../src/core/gpu2d_dirty.h"
+#endif
+
 u8 * MMU_struct::MMU_MEM[2][256] = {
 	//arm9
 	{
@@ -774,6 +778,9 @@ unsupported_mst:
 
 void MMU_VRAM_unmap_all()
 {
+#ifdef PSP
+	g_ge2dDirty.remapped = true;
+#endif
 	vramConfiguration.clear();
 
 	vram_arm7_map[0] = VRAM_PAGE_UNMAPPED;
@@ -804,6 +811,9 @@ void MMU_VRAM_unmap_all()
 
 static inline void MMU_VRAMmapControl(u8 block, u8 VRAMBankCnt)
 {
+#ifdef PSP
+	g_ge2dDirty.remapped = true;
+#endif
 	//handle WRAM, first of all
 	if(block == 7)
 	{
@@ -965,6 +975,9 @@ void MMU_Reset()
 {
 	memset(MMU.ARM9_DTCM, 0, sizeof(MMU.ARM9_DTCM));
 	memset(MMU.ARM9_ITCM, 0, sizeof(MMU.ARM9_ITCM));
+#ifdef PSP
+	ge2d_note_all();
+#endif
 	memset(MMU.ARM9_LCD,  0, sizeof(MMU.ARM9_LCD));
 	memset(MMU.ARM9_OAM,  0, sizeof(MMU.ARM9_OAM));
 	memset(MMU.ARM9_REG,  0, sizeof(MMU.ARM9_REG));
@@ -1092,6 +1105,7 @@ static void execsqrt() {
 	MMU.sqrtCycles = nds_timer + 26;
 	MMU.sqrtResult = ret;
 	MMU.sqrtRunning = TRUE;
+	nds_events_changed = true;
 	NDS_Reschedule();
 }
 
@@ -1164,6 +1178,7 @@ static void execdiv() {
 	MMU.divResult = res;
 	MMU.divMod = mod;
 	MMU.divRunning = TRUE;
+	nds_events_changed = true;
 	NDS_Reschedule();
 }
 
@@ -2310,6 +2325,78 @@ void DmaController::exec()
 	driver->DEBUG_UpdateIORegView(BaseDriver::EDEBUG_IOREG_DMA);
 }
 
+#ifdef PSP
+bool pspnds_dma_vram = true;
+
+// Copies and says whether that changed anything. Both addresses are even, bytes too.
+static bool copy_and_compare(u8 *__restrict to, const u8 *__restrict from, u32 bytes)
+{
+	u32 changed = 0;
+	if ((((uintptr_t)to ^ (uintptr_t)from) & 3) == 0)
+	{
+		if (((uintptr_t)to & 3) && bytes)
+		{
+			changed |= *(u16 *)to ^ *(const u16 *)from;
+			*(u16 *)to = *(const u16 *)from;
+			to += 2; from += 2; bytes -= 2;
+		}
+		for (; bytes >= 16; bytes -= 16, to += 16, from += 16)
+		{
+			const u32 *f = (const u32 *)from;
+			u32 *t = (u32 *)to;
+			const u32 a = f[0], b = f[1], c = f[2], d = f[3];
+			changed |= (t[0] ^ a) | (t[1] ^ b) | (t[2] ^ c) | (t[3] ^ d);
+			t[0] = a; t[1] = b; t[2] = c; t[3] = d;
+		}
+	}
+	for (; bytes; bytes -= 2, to += 2, from += 2)
+	{
+		changed |= *(u16 *)to ^ *(const u16 *)from;
+		*(u16 *)to = *(const u16 *)from;
+	}
+	return changed != 0;
+}
+
+// ARM9 DMA from main memory to video or sprite memory, with the same result as a
+// _MMU_ARM9_write16() or _MMU_ARM9_write32() for each unit. False: not done.
+static bool dma_to_video(u32 dst, const u8 *from, u32 bytes)
+{
+	const u32 end = dst + bytes;
+	// From 0x068A4000 on, MMU_LCDmap() does not keep the offset.
+	if ((dst >> 24) == 0x06 && end <= 0x068A4000)
+	{
+		while (dst != end)
+		{
+			const u32 part = std::min(end - dst, 0x4000 - (dst & 0x3FFF));
+			bool unmapped, restricted;
+			const u32 at = MMU_LCDmap<ARMCPU_ARM9>(dst, unmapped, restricted);
+			if (!unmapped)
+			{
+				if (JIT.JIT_MEM[ARMCPU_ARM9][at >> 14])
+					for (u32 off = 0; off < part; off += 2)
+						pspnds_jit_invalidate(ARMCPU_ARM9, at + off, 1);
+				ge2d_note_memory(at, copy_and_compare(MMU.MMU_MEM[ARMCPU_ARM9][at >> 20] + (at & MMU.MMU_MASK[ARMCPU_ARM9][at >> 20]), from, part));
+			}
+			dst += part;
+			from += part;
+		}
+		return true;
+	}
+	if ((dst >> 24) == 0x07 && (dst & 0x7FF) + bytes <= 0x800)
+	{
+		while (dst != end)
+		{
+			const u32 part = std::min(end - dst, 0x400 - (dst & 0x3FF));
+			ge2d_note_oam(dst, copy_and_compare(MMU.ARM9_OAM + (dst & 0x7FF), from, part));
+			dst += part;
+			from += part;
+		}
+		return true;
+	}
+	return false;
+}
+#endif
+
 template<int PROCNUM>
 void DmaController::doCopy()
 {
@@ -2392,6 +2479,17 @@ void DmaController::doCopy()
 		for (u32 off = 0; off < todo * sz; off += 2)
 			pspnds_jit_invalidate_main(dst0 + off, _MMU_MAIN_MEM_MASK16, 1);
 #endif
+	} else if (PROCNUM == ARMCPU_ARM9 && pspnds_dma_vram && srcinc == sz && dstinc == sz && srcMain && todo >= 8 && todo <= 0x100000
+		&& src0 + todo * sz <= 0x400000 && ((src | dst) & (sz - 1)) == 0
+		&& (MMU.DTCMRegion >= src + todo * sz || MMU.DTCMRegion + 0x4000 <= src)
+		&& (MMU.DTCMRegion >= dst + todo * sz || MMU.DTCMRegion + 0x4000 <= dst)
+		&& dma_to_video(dst, MMU.MAIN_MEM + src0, todo * sz)) {
+		// Every unit takes as long as the first.
+		time_elapsed = todo * (sz == 4
+			? _MMU_accesstime<PROCNUM,MMU_AT_DMA,32,MMU_AD_READ,TRUE>(src,true) + _MMU_accesstime<PROCNUM,MMU_AT_DMA,32,MMU_AD_WRITE,TRUE>(dst,true)
+			: _MMU_accesstime<PROCNUM,MMU_AT_DMA,16,MMU_AD_READ,TRUE>(src,true) + _MMU_accesstime<PROCNUM,MMU_AT_DMA,16,MMU_AD_WRITE,TRUE>(dst,true));
+		src += todo * sz;
+		dst += todo * sz;
 	} else
 #endif
 	if(sz==4) {
@@ -2421,6 +2519,7 @@ void DmaController::doCopy()
 	//reschedule an event for the end of this dma, and figure out how much it cost us
 	doSchedule();
 	nextEvent += time_elapsed;
+	nds_events_changed = true;
 
 	//freeze the ARM9 bus for the duration of this DMA
 	//thats not entirely accurate
@@ -3404,7 +3503,11 @@ void DESMUME_FASTCALL _MMU_ARM9_write08(u32 adr, u8 val)
 	if (adrBank < 0x02)
 	{
 #ifdef HAVE_JIT
+#ifdef PSP
+		pspnds_jit_invalidate(ARMCPU_ARM9, adr, 1);
+#else
 		JIT_COMPILED_FUNC_KNOWNBANK(adr, ARM9_ITCM, 0x7FFF, 0) = 0;
+#endif
 #endif
 		T1WriteByte(MMU.ARM9_ITCM, adr & 0x7FFF, val);
 		return;
@@ -3421,6 +3524,9 @@ void DESMUME_FASTCALL _MMU_ARM9_write08(u32 adr, u8 val)
 	{
 		case 0x04: // I/O register
 		{
+#ifdef PSP
+			ge2d_note_register(adr, MMU.ARM9_REG, 1, val);
+#endif
 			if (!validateIORegsWrite<ARMCPU_ARM9>(adr, 8, val)) return;
 			
 			// TODO: add pal reg
@@ -3931,6 +4037,9 @@ void DESMUME_FASTCALL _MMU_ARM9_write08(u32 adr, u8 val)
 		}
 			
 		case 0x07: // OAM attributes
+#ifdef PSP
+			ge2d_note_oam(adr, MMU.ARM9_OAM[adr & 0x07FF] != val);
+#endif
 			T1WriteByte(MMU.ARM9_OAM, adr & 0x07FF, val);
 			return;
 	}
@@ -3941,8 +4050,16 @@ void DESMUME_FASTCALL _MMU_ARM9_write08(u32 adr, u8 val)
 	if(restricted) return; //block 8bit vram writes
 
 #ifdef HAVE_JIT
+#ifdef PSP
+	pspnds_jit_invalidate(ARMCPU_ARM9, adr, 1);
+#else
 	if (JIT_MAPPED(adr, ARMCPU_ARM9))
 		JIT_COMPILED_FUNC_PREMASKED(adr, ARMCPU_ARM9, 0) = 0;
+#endif
+#endif
+
+#ifdef PSP
+	ge2d_note_memory(adr, MMU.MMU_MEM[ARMCPU_ARM9][adr>>20][adr&MMU.MMU_MASK[ARMCPU_ARM9][adr>>20]] != val);
 #endif
 
 	// Removed the &0xFF as they are implicit with the adr&0x0FFFFFFF [shash]
@@ -3960,7 +4077,11 @@ void DESMUME_FASTCALL _MMU_ARM9_write16(u32 adr, u16 val)
 	if (adrBank < 0x02)
 	{
 #ifdef HAVE_JIT
+#ifdef PSP
+		pspnds_jit_invalidate(ARMCPU_ARM9, adr, 1);
+#else
 		JIT_COMPILED_FUNC_KNOWNBANK(adr, ARM9_ITCM, 0x7FFF, 0) = 0;
+#endif
 #endif
 		T1WriteWord(MMU.ARM9_ITCM, adr & 0x7FFF, val);
 		return;
@@ -3973,6 +4094,9 @@ void DESMUME_FASTCALL _MMU_ARM9_write16(u32 adr, u16 val)
 	{
 		case 0x04: // I/O register
 		{
+#ifdef PSP
+			ge2d_note_register(adr, MMU.ARM9_REG, 2, val);
+#endif
 			if (!validateIORegsWrite<ARMCPU_ARM9>(adr, 16, val)) return;
 			
 			// TODO: add pal reg
@@ -4648,6 +4772,9 @@ void DESMUME_FASTCALL _MMU_ARM9_write16(u32 adr, u16 val)
 		}
 			
 		case 0x07: // OAM attributes
+#ifdef PSP
+			ge2d_note_oam(adr, T1ReadWord_guaranteedAligned(MMU.ARM9_OAM, adr & 0x07FF) != val);
+#endif
 			T1WriteWord(MMU.ARM9_OAM, adr & 0x07FF, val);
 			return;
 	}
@@ -4657,8 +4784,16 @@ void DESMUME_FASTCALL _MMU_ARM9_write16(u32 adr, u16 val)
 	if(unmapped) return;
 
 #ifdef HAVE_JIT
+#ifdef PSP
+	pspnds_jit_invalidate(ARMCPU_ARM9, adr, 1);
+#else
 	if (JIT_MAPPED(adr, ARMCPU_ARM9))
 		JIT_COMPILED_FUNC_PREMASKED(adr, ARMCPU_ARM9, 0) = 0;
+#endif
+#endif
+
+#ifdef PSP
+	ge2d_note_memory(adr, T1ReadWord_guaranteedAligned(MMU.MMU_MEM[ARMCPU_ARM9][adr>>20], adr&MMU.MMU_MASK[ARMCPU_ARM9][adr>>20]) != val);
 #endif
 
 	// Removed the &0xFF as they are implicit with the adr&0x0FFFFFFF [shash]
@@ -4676,8 +4811,12 @@ void DESMUME_FASTCALL _MMU_ARM9_write32(u32 adr, u32 val)
 	if (adrBank < 0x02)
 	{
 #ifdef HAVE_JIT
+#ifdef PSP
+		pspnds_jit_invalidate(ARMCPU_ARM9, adr, 2);
+#else
 		JIT_COMPILED_FUNC_KNOWNBANK(adr, ARM9_ITCM, 0x7FFF, 0) = 0;
 		JIT_COMPILED_FUNC_KNOWNBANK(adr, ARM9_ITCM, 0x7FFF, 1) = 0;
+#endif
 #endif
 		T1WriteLong(MMU.ARM9_ITCM, adr & 0x7FFF, val);
 		return ;
@@ -4698,6 +4837,9 @@ void DESMUME_FASTCALL _MMU_ARM9_write32(u32 adr, u32 val)
 	{
 		case 0x04: // I/O register
 		{
+#ifdef PSP
+			ge2d_note_register(adr, MMU.ARM9_REG, 4, val);
+#endif
 			if (!validateIORegsWrite<ARMCPU_ARM9>(adr, 32, val)) return;
 			
 			//this blocks writes to memories when the engines that control them are powered down
@@ -5188,6 +5330,9 @@ void DESMUME_FASTCALL _MMU_ARM9_write32(u32 adr, u32 val)
 		}
 			
 		case 0x07: // OAM attributes
+#ifdef PSP
+			ge2d_note_oam(adr, T1ReadLong_guaranteedAligned(MMU.ARM9_OAM, adr & 0x07FF) != val);
+#endif
 			T1WriteLong(MMU.ARM9_OAM, adr & 0x07FF, val);
 			return;
 	}
@@ -5197,11 +5342,19 @@ void DESMUME_FASTCALL _MMU_ARM9_write32(u32 adr, u32 val)
 	if(unmapped) return;
 
 #ifdef HAVE_JIT
+#ifdef PSP
+	pspnds_jit_invalidate(ARMCPU_ARM9, adr, 2);
+#else
 	if (JIT_MAPPED(adr, ARMCPU_ARM9))
 	{
 		JIT_COMPILED_FUNC_PREMASKED(adr, ARMCPU_ARM9, 0) = 0;
 		JIT_COMPILED_FUNC_PREMASKED(adr, ARMCPU_ARM9, 1) = 0;
 	}
+#endif
+#endif
+
+#ifdef PSP
+	ge2d_note_memory(adr, T1ReadLong_guaranteedAligned(MMU.MMU_MEM[ARMCPU_ARM9][adr>>20], adr&MMU.MMU_MASK[ARMCPU_ARM9][adr>>20]) != val);
 #endif
 
 	// Removed the &0xFF as they are implicit with the adr&0x0FFFFFFF [shash]
@@ -5595,6 +5748,15 @@ u32 DESMUME_FASTCALL _MMU_ARM9_read32(u32 adr)
 void DESMUME_FASTCALL _MMU_ARM7_write08(u32 adr, u8 val)
 {
 	adr &= 0x0FFFFFFF;
+#ifdef PSP
+	// ARM7 private work RAM holds its stacks. Nothing else maps there.
+	if ((adr & 0x0F800000) == 0x03800000)
+	{
+		pspnds_jit_invalidate(ARMCPU_ARM7, 0x03800000 | (adr & 0xFFFF), 1);
+		MMU.ARM7_ERAM[adr & 0xFFFF] = val;
+		return;
+	}
+#endif
 
 	mmu_log_debug_ARM7(adr, "(write08) 0x%02X", val);
 
@@ -5711,8 +5873,12 @@ void DESMUME_FASTCALL _MMU_ARM7_write08(u32 adr, u8 val)
 	if(unmapped) return;
 
 #ifdef HAVE_JIT
+#ifdef PSP
+	pspnds_jit_invalidate(ARMCPU_ARM7, adr, 1);
+#else
 	if (JIT_MAPPED(adr, ARMCPU_ARM7))
 		JIT_COMPILED_FUNC_PREMASKED(adr, ARMCPU_ARM7, 0) = 0;
+#endif
 #endif
 	
 	// Removed the &0xFF as they are implicit with the adr&0x0FFFFFFF [shash]
@@ -5723,6 +5889,15 @@ void DESMUME_FASTCALL _MMU_ARM7_write08(u32 adr, u8 val)
 void DESMUME_FASTCALL _MMU_ARM7_write16(u32 adr, u16 val)
 {
 	adr &= 0x0FFFFFFE;
+#ifdef PSP
+	// ARM7 private work RAM holds its stacks. Nothing else maps there.
+	if ((adr & 0x0F800000) == 0x03800000)
+	{
+		pspnds_jit_invalidate(ARMCPU_ARM7, 0x03800000 | (adr & 0xFFFF), 1);
+		T1WriteWord(MMU.ARM7_ERAM, adr & 0xFFFF, val);
+		return;
+	}
+#endif
 
 	mmu_log_debug_ARM7(adr, "(write16) 0x%04X", val);
 
@@ -5897,8 +6072,12 @@ void DESMUME_FASTCALL _MMU_ARM7_write16(u32 adr, u16 val)
 	if(unmapped) return;
 
 #ifdef HAVE_JIT
+#ifdef PSP
+	pspnds_jit_invalidate(ARMCPU_ARM7, adr, 1);
+#else
 	if (JIT_MAPPED(adr, ARMCPU_ARM7))
 		JIT_COMPILED_FUNC_PREMASKED(adr, ARMCPU_ARM7, 0) = 0;
+#endif
 #endif
 
 	// Removed the &0xFF as they are implicit with the adr&0x0FFFFFFF [shash]
@@ -5908,6 +6087,15 @@ void DESMUME_FASTCALL _MMU_ARM7_write16(u32 adr, u16 val)
 void DESMUME_FASTCALL _MMU_ARM7_write32(u32 adr, u32 val)
 {
 	adr &= 0x0FFFFFFC;
+#ifdef PSP
+	// ARM7 private work RAM holds its stacks. Nothing else maps there.
+	if ((adr & 0x0F800000) == 0x03800000)
+	{
+		pspnds_jit_invalidate(ARMCPU_ARM7, 0x03800000 | (adr & 0xFFFF), 2);
+		T1WriteLong(MMU.ARM7_ERAM, adr & 0xFFFF, val);
+		return;
+	}
+#endif
 
 	mmu_log_debug_ARM7(adr, "(write32) 0x%08X", val);
 
@@ -5996,11 +6184,15 @@ void DESMUME_FASTCALL _MMU_ARM7_write32(u32 adr, u32 val)
 	if(unmapped) return;
 
 #ifdef HAVE_JIT
+#ifdef PSP
+	pspnds_jit_invalidate(ARMCPU_ARM7, adr, 2);
+#else
 	if (JIT_MAPPED(adr, ARMCPU_ARM7))
 	{
 		JIT_COMPILED_FUNC_PREMASKED(adr, ARMCPU_ARM7, 0) = 0;
 		JIT_COMPILED_FUNC_PREMASKED(adr, ARMCPU_ARM7, 1) = 0;
 	}
+#endif
 #endif
 
 	// Removed the &0xFF as they are implicit with the adr&0x0FFFFFFF [shash]
@@ -6011,6 +6203,10 @@ void DESMUME_FASTCALL _MMU_ARM7_write32(u32 adr, u32 val)
 u8 DESMUME_FASTCALL _MMU_ARM7_read08(u32 adr)
 {
 	adr &= 0x0FFFFFFF;
+#ifdef PSP
+	if ((adr & 0x0F800000) == 0x03800000)
+		return MMU.ARM7_ERAM[adr & 0xFFFF];
+#endif
 
 	mmu_log_debug_ARM7(adr, "(read08) 0x%02X", MMU.MMU_MEM[ARMCPU_ARM7][(adr>>20)&0xFF][adr&MMU.MMU_MASK[ARMCPU_ARM7][(adr>>20)&0xFF]]);
 
@@ -6093,6 +6289,10 @@ u8 DESMUME_FASTCALL _MMU_ARM7_read08(u32 adr)
 u16 DESMUME_FASTCALL _MMU_ARM7_read16(u32 adr)
 {
 	adr &= 0x0FFFFFFE;
+#ifdef PSP
+	if ((adr & 0x0F800000) == 0x03800000)
+		return T1ReadWord_guaranteedAligned(MMU.ARM7_ERAM, adr & 0xFFFF);
+#endif
 
 	mmu_log_debug_ARM7(adr, "(read16) 0x%04X", T1ReadWord(MMU.MMU_MEM[ARMCPU_ARM7][(adr>>20)&0xFF], adr & MMU.MMU_MASK[ARMCPU_ARM7][(adr>>20)&0xFF]));
 
@@ -6179,6 +6379,10 @@ u16 DESMUME_FASTCALL _MMU_ARM7_read16(u32 adr)
 u32 DESMUME_FASTCALL _MMU_ARM7_read32(u32 adr)
 {
 	adr &= 0x0FFFFFFC;
+#ifdef PSP
+	if ((adr & 0x0F800000) == 0x03800000)
+		return T1ReadLong_guaranteedAligned(MMU.ARM7_ERAM, adr & 0xFFFF);
+#endif
 
 	mmu_log_debug_ARM7(adr, "(read32) 0x%08X", T1ReadLong(MMU.MMU_MEM[ARMCPU_ARM7][(adr>>20)&0xFF], adr & MMU.MMU_MASK[ARMCPU_ARM7][(adr>>20)&0xFF]));
 

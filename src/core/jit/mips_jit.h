@@ -7,6 +7,8 @@
 // Until that port is complete, requesting JIT falls back to the interpreter.
 
 bool mips_jit_available();
+// Takes effect at the next arm_jit_reset(). Sizes above 1 are experimental.
+void mips_jit_set_block_size(int ops);
 bool mips_jit_init();
 void mips_jit_shutdown();
 const char *mips_jit_status();

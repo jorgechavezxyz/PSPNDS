@@ -60,6 +60,12 @@ extern "C" void arm_jit_begin_exec(u32 proc, s32 arm9, s32 arm7, s32 limit, cons
 extern "C" unsigned int sceKernelGetSystemTimeLow(void);
 unsigned pspnds_prof_2d_us = 0;
 unsigned pspnds_prof_3d_us = 0;
+// Reading the clock is a system call, too dear for every line and every 3D command.
+// One frame in 17 is timed and counted 17 times. (pspnds-alltimes: every frame)
+bool pspnds_time_all = false;
+static unsigned s_timeScale = 0; // 0: this frame is not timed
+static FORCEINLINE unsigned part_start() { return s_timeScale ? sceKernelGetSystemTimeLow() : 0; }
+static FORCEINLINE void part_end(unsigned &sum, unsigned t0) { if (s_timeScale) sum += (sceKernelGetSystemTimeLow() - t0) * s_timeScale; }
 #include "psp_offload.h"
 #endif
 #include "slot1.h"
@@ -69,6 +75,9 @@ unsigned pspnds_prof_3d_us = 0;
 #include "wifi.h"
 #include "Database.h"
 #include "frontend/modules/Disassembler.h"
+#if defined(PSP) && defined(HAVE_JIT)
+#include "idle_skip.h"
+#endif
 
 #if defined(HOST_WINDOWS) && !defined(TARGET_INTERFACE)
 #include "display.h"
@@ -1020,6 +1029,13 @@ u64 nds_arm9_timer, nds_arm7_timer;
 
 static const u64 kNever = 0xFFFFFFFFFFFFFFFFULL;
 
+bool nds_events_changed = true;
+// When the first event other than the display one is due. Only right while nds_events_changed is false.
+static u64 s_nextOther = 0;
+// The 3D FIFO moves once per command sent, hundreds of times a frame. It is left
+// out of s_nextOther and read directly, so moving it costs no rescan.
+bool pspnds_gxevent = true;
+
 struct TSequenceItem
 {
 	virtual ~TSequenceItem() {}
@@ -1070,9 +1086,9 @@ struct TSequenceItem_GXFIFO : public TSequenceItem
 			enabled = false;
 #ifdef PSP
 			{
-				unsigned t0 = sceKernelGetSystemTimeLow();
+				const unsigned t0 = part_start();
 				gfx3d_execute3D();
-				pspnds_prof_3d_us += sceKernelGetSystemTimeLow() - t0;
+				part_end(pspnds_prof_3d_us, t0);
 			}
 #else
 			gfx3d_execute3D();
@@ -1328,6 +1344,8 @@ struct Sequencer
 	void init();
 
 	void execHardware();
+	u64 findNextOther();
+	u64 nextOther();
 	u64 findNext();
 
 	void save(EMUFILE &os)
@@ -1373,6 +1391,8 @@ struct Sequencer
 } sequencer;
 
 #ifdef PSP
+const bool *nds_reschedule_flag() { return &sequencer.reschedule; }
+
 extern "C" int pspnds_jit_slice_live(void)
 {
 	return execute && !sequencer.reschedule;
@@ -1386,6 +1406,7 @@ void NDS_RescheduleGXFIFO(u32 cost)
 		sequencer.gxfifo.enabled = true;
 	}
 	MMU.gfx3dCycles += cost;
+	if(!pspnds_gxevent) nds_events_changed = true;
 	NDS_Reschedule();
 }
 
@@ -1396,6 +1417,7 @@ void NDS_RescheduleTimers()
 	check(1,0); check(1,1); check(1,2); check(1,3);
 #undef check
 
+	nds_events_changed = true;
 	NDS_Reschedule();
 }
 
@@ -1419,12 +1441,14 @@ void NDS_RescheduleReadSlot1(int procnum, int size)
 	sequencer.readslot1.timestamp = nds_timer + delay;
 	sequencer.readslot1.enabled = true;
 
+	nds_events_changed = true;
 	NDS_Reschedule();
 }
 
 void NDS_RescheduleDMA()
 {
 	//TBD
+	nds_events_changed = true;
 	NDS_Reschedule();
 
 }
@@ -1501,9 +1525,9 @@ static void execHardware_hblank()
 		
 #ifdef PSP
 		{
-			unsigned t0 = sceKernelGetSystemTimeLow();
+			const unsigned t0 = part_start();
 			GPU->RenderLine(nds.VCount);
-			pspnds_prof_2d_us += sceKernelGetSystemTimeLow() - t0;
+			part_end(pspnds_prof_2d_us, t0);
 		}
 #else
 		GPU->RenderLine(nds.VCount);
@@ -1796,14 +1820,14 @@ FORCEINLINE u64 _fast_min(u64 a, u64 b)
 
 
 
-u64 Sequencer::findNext()
+// The first event other than the display one.
+u64 Sequencer::findNextOther()
 {
-	//this one is always enabled so dont bother to check it
-	u64 next = dispcnt.next();
+	u64 next = kNever;
 
 	if(divider.isEnabled()) next = _fast_min(next,divider.next());
 	if(sqrtunit.isEnabled()) next = _fast_min(next,sqrtunit.next());
-	if(gxfifo.enabled) next = _fast_min(next,gxfifo.next());
+	if(gxfifo.enabled && !pspnds_gxevent) next = _fast_min(next,gxfifo.next());
 	if(readslot1.isEnabled()) next = _fast_min(next,readslot1.next());
 	if (wifi.enabled) next = _fast_min(next,wifi.next());
 
@@ -1817,6 +1841,24 @@ u64 Sequencer::findNext()
 #undef test
 
 	return next;
+}
+
+// When the first event other than the display one is due, the 3D FIFO included.
+u64 Sequencer::nextOther()
+{
+	if (nds_events_changed)
+	{
+		s_nextOther = findNextOther();
+		nds_events_changed = false;
+	}
+	if (pspnds_gxevent && gxfifo.enabled) return _fast_min(s_nextOther, MMU.gfx3dCycles);
+	return s_nextOther;
+}
+
+u64 Sequencer::findNext()
+{
+	//this one is always enabled so dont bother to check it
+	return _fast_min(dispcnt.next(), nextOther());
 }
 
 void Sequencer::execHardware()
@@ -1861,7 +1903,21 @@ void Sequencer::execHardware()
 		}
 	}
 
-	if (wifiHandler->GetCurrentEmulationLevel() != WifiEmulationLevel_Off)
+	// Most stops are for the display alone, or for one 3D command.
+	bool gxDone = false;
+	if (!nds_events_changed && nds_timer < s_nextOther)
+	{
+		if (!pspnds_gxevent || !gxfifo.isTriggered())
+			return;
+		gxfifo.exec();
+		// A DMA the command started runs in this same pass, below.
+		if (!nds_events_changed)
+			return;
+		gxDone = true;
+	}
+	nds_events_changed = true;
+
+	if (!gxDone && wifiHandler->GetCurrentEmulationLevel() != WifiEmulationLevel_Off)
 	{
 		if (wifi.isTriggered())
 		{
@@ -1870,9 +1926,12 @@ void Sequencer::execHardware()
 		}
 	}
 	
-	if(divider.isTriggered()) divider.exec();
-	if(sqrtunit.isTriggered()) sqrtunit.exec();
-	if(gxfifo.isTriggered()) gxfifo.exec();
+	if(!gxDone)
+	{
+		if(divider.isTriggered()) divider.exec();
+		if(sqrtunit.isTriggered()) sqrtunit.exec();
+		if(gxfifo.isTriggered()) gxfifo.exec();
+	}
 	if(readslot1.isTriggered()) readslot1.exec();
 
 
@@ -2025,17 +2084,136 @@ static FORCEINLINE s32 minarmtime(s32 arm9, s32 arm7)
 		return arm7;
 }
 
+#if defined(PSP) && defined(HAVE_JIT)
+// Runs one CPU, one compiled entry at a time, until it catches up with the other one or
+// the scheduler has to look at something. SOLO: the other CPU is halted, so only the
+// end of the timeslice stops it. Returns the CPU's new time.
+template<int PROCNUM, bool SOLO>
+static s32 runAhead(const u64 nds_timer_base, const s32 s32next, s32 self, const s32 other)
+{
+	armcpu_t &cpu = PROCNUM ? NDS_ARM7 : NDS_ARM9;
+	const u32 stop = CPU_FREEZE_WAIT_IRQ | CPU_FREEZE_IDLE_LOOP | (PROCNUM ? CPU_FREEZE_OVERCLOCK_HACK : 0);
+	// The next instruction may only start before this time.
+	s32 limit = SOLO ? s32next : std::min(other, s32next);
+	// On a tie ARM9 goes first and may have asked for the scheduler. ARM7 then still gets
+	// one instruction, but not a whole group or unit.
+	if (sequencer.reschedule || !execute)
+		limit = self + 1;
+	// Units write only the low word of the clock. In the rare slice where that
+	// would carry, they run one instruction at a time.
+	const bool carry = (u32)nds_timer_base > 0xFFFF0000u;
+	do
+	{
+		const u32 pc = cpu.instruct_adr & (cpu.CPSR.bits.T ? 0xFFFFFFFE : 0xFFFFFFFC);
+		cpu.instruct_adr = pc;
+		const ArmOpCompiled f = (ArmOpCompiled)JIT_COMPILED_FUNC(pc, PROCNUM);
+		if (f && pspnds_jit_units)
+		{
+			self = arm_jit_run(f, self, carry ? self + 1 : limit, (u32)nds_timer_base, &arm_jit_env[PROCNUM]);
+			nds_timer = nds_timer_base + ((SOLO || self < other) ? self : other);
+			continue;
+		}
+		const u32 cycles = f ? arm_jit_invoke<true>(f, PROCNUM ? (limit - self + 1) >> 1 : limit - self, pc, PROCNUM)
+			: arm_jit_compile<PROCNUM>();
+		self += PROCNUM ? (cycles << 1) : cycles;
+		nds_timer = nds_timer_base + ((SOLO || self < other) ? self : other);
+	}
+	while (self < limit && !sequencer.reschedule && execute
+		&& !(cpu.freeze & stop) && !nds.freezeBus);
+	return self;
+}
+#endif
+
+#ifdef PSP
+bool pspnds_pass_stops = true;
+
+// Whether execHardware_interrupts() would change anything for this CPU.
+template<int PROCNUM> static bool irq_would_act()
+{
+	const u32 masked = MMU.gen_IF<PROCNUM>() & MMU.reg_IE[PROCNUM];
+	return masked && ((ARMPROC.freeze & CPU_FREEZE_IRQ_IE_IF) || (MMU.reg_IME[PROCNUM] && !ARMPROC.CPSR.bits.I));
+}
+
+static FORCEINLINE bool irqs_would_act()
+{
+	return (((MMU.reg_IF_bits[0] | IRQ_MASK_ARM9_GXFIFO) & MMU.reg_IE[0]) | (MMU.reg_IF_bits[1] & MMU.reg_IE[1]))
+		&& (irq_would_act<ARMCPU_ARM9>() || irq_would_act<ARMCPU_ARM7>());
+}
+
+// Many stops find nothing to do. Called where the loop is about to end: if this stop is
+// one of those, goes on to the next one without leaving the loop and returns true.
+// Most calls end at the first few checks, so those are the cheap ones.
+static bool pass_stop(const u64 base, s32 &s32next, const s32 timer, s32 &arm9, s32 &arm7)
+{
+	if (!pspnds_pass_stops)
+		return false;
+	TSequenceItem &d = sequencer.dispcnt;
+	if (timer < s32next)
+	{
+		// A reschedule was asked for. It only matters if the next event moved.
+		if (sequencer.findNext() != base + s32next || irqs_would_act())
+			return false;
+	}
+	else
+	{
+		// The display event's time has come. Two of its phases usually do nothing.
+		if (d.timestamp != base + s32next || nds_timer != base + timer)
+			return false;
+		u64 after;
+		if (d.param == ESI_DISPCNT_HDraw)
+			after = d.timestamp + (267-8)*6*2;
+		else if (d.param == ESI_DISPCNT_HStartIRQ && nds.VCount != 192
+			&& !((MMU.reg_IF_pending[0] | MMU.reg_IF_pending[1]) & (1<<IRQ_BIT_LCD_VMATCH)))
+			after = d.timestamp + 7*6*2;
+		else
+			return false;
+		const u64 other = sequencer.nextOther();
+		if (nds_timer >= after || nds_timer >= other || irqs_would_act())
+			return false;
+		if (!execute || nds.freezeBus || (NDS_ARM7.freeze & CPU_FREEZE_OVERCLOCK_HACK))
+			return false;
+		d.param++;
+		d.timestamp = after;
+		s32next = (s32)(_fast_min(after, other) - base);
+	}
+	if (!execute || nds.freezeBus || (NDS_ARM7.freeze & CPU_FREEZE_OVERCLOCK_HACK))
+		return false;
+	sequencer.reschedule = false;
+	// As at any stop, the clock of a halted CPU goes back to the present.
+	if (NDS_ARM9.freeze & CPU_FREEZE_WAIT_IRQ) { nds.idleCycles[0] -= arm9 - timer; arm9 = timer; }
+	if (NDS_ARM7.freeze & CPU_FREEZE_WAIT_IRQ) { nds.idleCycles[1] -= arm7 - timer; arm7 = timer; }
+	return true;
+}
+#endif
+
 #ifdef HAVE_JIT
 template<bool doarm9, bool doarm7, bool jit>
 #else
 template<bool doarm9, bool doarm7>
 #endif
 static /*donotinline*/ std::pair<s32,s32> armInnerLoop(
-	const u64 nds_timer_base, const s32 s32next, s32 arm9, s32 arm7)
+	const u64 nds_timer_base, s32 s32next, s32 arm9, s32 arm7)
 {
 	s32 timer = minarmtime<doarm9,doarm7>(arm9,arm7);
+#ifdef PSP
+	while((timer < s32next && !sequencer.reschedule && execute) || pass_stop(nds_timer_base, s32next, timer, arm9, arm7))
+#else
 	while(timer < s32next && !sequencer.reschedule && execute)
+#endif
 	{
+#if defined(PSP) && defined(HAVE_JIT)
+		// A CPU is polling memory in a short loop. This keeps the same order and
+		// timing as the code below, but skips passes that cannot change anything.
+		if (jit && ((NDS_ARM9.freeze | NDS_ARM7.freeze) & CPU_FREEZE_IDLE_LOOP) && !nds.freezeBus)
+		{
+			const bool more = idle_skip_run(nds_timer_base, s32next, arm9, arm7);
+			timer = minarmtime<doarm9,doarm7>(arm9,arm7);
+			nds_timer = nds_timer_base + timer;
+			// When only a halted CPU is left behind, the code below moves it on.
+			if (more || timer >= s32next)
+				continue;
+		}
+#endif
 		// breakpoint handling
 		#if defined(HOST_WINDOWS) && !defined(TARGET_INTERFACE)
 		const std::vector<u32> *breakpointList9 = NDS_ARM9.breakPoints;
@@ -2071,18 +2249,28 @@ static /*donotinline*/ std::pair<s32,s32> armInnerLoop(
 				arm9log();
 				debug();
 #ifdef HAVE_JIT
+#ifdef PSP
+				if (jit && saveBlockSizeJIT == 1 && (!doarm7 || arm9 < arm7))
+					arm9 = runAhead<ARMCPU_ARM9,!doarm7>(nds_timer_base, s32next, arm9, arm7);
+				else
+#endif
 				if (jit && doarm7 && arm9 < arm7)
 				{
-#ifdef PSP_CATCHUP_ASM
-					arm9 = arm_jit_catchup(0, arm9, arm7, s32next, &nds_timer_base);
-#else
 					do
 					{
+#ifdef PSP
+						// Longer blocks stop themselves where this loop would.
+						if (saveBlockSizeJIT > 1)
+							arm_jit_begin_exec(0, arm9, arm7, s32next, &nds_timer_base);
+#endif
 						arm9 += armcpu_exec<ARMCPU_ARM9,true>();
 						nds_timer = nds_timer_base + minarmtime<doarm9,doarm7>(arm9,arm7);
 					}
 					while (arm9 < arm7 && arm9 < s32next && !sequencer.reschedule && execute
-						&& !(NDS_ARM9.freeze & CPU_FREEZE_WAIT_IRQ) && !nds.freezeBus);
+						&& !(NDS_ARM9.freeze & (CPU_FREEZE_WAIT_IRQ|CPU_FREEZE_IDLE_LOOP)) && !nds.freezeBus);
+#ifdef PSP
+					if (saveBlockSizeJIT > 1)
+						arm_jit_end_exec();
 #endif
 				}
 				else
@@ -2127,18 +2315,28 @@ static /*donotinline*/ std::pair<s32,s32> armInnerLoop(
 			{
 				arm7log();
 #ifdef HAVE_JIT
+#ifdef PSP
+				if (jit && saveBlockSizeJIT == 1 && doarm9 && arm7 < arm9)
+					arm7 = runAhead<ARMCPU_ARM7,false>(nds_timer_base, s32next, arm7, arm9);
+				else
+#endif
 				if (jit && doarm9 && arm7 < arm9)
 				{
-#ifdef PSP_CATCHUP_ASM
-					arm7 = arm_jit_catchup(1, arm7, arm9, s32next, &nds_timer_base);
-#else
 					do
 					{
+#ifdef PSP
+						// Longer blocks stop themselves where this loop would.
+						if (saveBlockSizeJIT > 1)
+							arm_jit_begin_exec(1, arm9, arm7, s32next, &nds_timer_base);
+#endif
 						arm7 += (armcpu_exec<ARMCPU_ARM7,true>()<<1);
 						nds_timer = nds_timer_base + minarmtime<doarm9,doarm7>(arm9,arm7);
 					}
 					while (arm7 < arm9 && arm7 < s32next && !sequencer.reschedule && execute
-						&& !(NDS_ARM7.freeze & (CPU_FREEZE_WAIT_IRQ|CPU_FREEZE_OVERCLOCK_HACK)) && !nds.freezeBus);
+						&& !(NDS_ARM7.freeze & (CPU_FREEZE_WAIT_IRQ|CPU_FREEZE_OVERCLOCK_HACK|CPU_FREEZE_IDLE_LOOP)) && !nds.freezeBus);
+#ifdef PSP
+					if (saveBlockSizeJIT > 1)
+						arm_jit_end_exec();
 #endif
 				}
 				else
@@ -2282,6 +2480,13 @@ void NDS_exec(s32 nb)
 	LagFrameFlag=1;
 
 	sequencer.nds_vblankEnded = false;
+	nds_events_changed = true; // a state may have been loaded since the last frame
+#ifdef PSP
+	{
+		static unsigned n;
+		s_timeScale = pspnds_time_all ? 1 : (n++ % 17 == 0 ? 17 : 0);
+	}
+#endif
 
 	nds.cpuloopIterationCount = 0;
 
@@ -2454,6 +2659,10 @@ template<int PROCNUM> static void execHardware_interrupts_core()
 
 void execHardware_interrupts()
 {
+	// Neither CPU has an interrupt it listens to. The one flag that is worked out
+	// from the geometry FIFO's state counts as set here.
+	if (!(((MMU.reg_IF_bits[0] | IRQ_MASK_ARM9_GXFIFO) & MMU.reg_IE[0]) | (MMU.reg_IF_bits[1] & MMU.reg_IE[1])))
+		return;
 	execHardware_interrupts_core<ARMCPU_ARM9>();
 	execHardware_interrupts_core<ARMCPU_ARM7>();
 }

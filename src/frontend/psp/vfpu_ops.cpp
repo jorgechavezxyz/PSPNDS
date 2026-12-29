@@ -69,6 +69,11 @@ void vfpu_audio_process(int16_t *dst, const int16_t *src, int sampleCount, int m
 	if (dst == src)
 		return;
 
+	if ((((uintptr_t)dst) ^ ((uintptr_t)src)) & 15) {
+		memcpy(dst, src, words * sizeof(int16_t));
+		return;
+	}
+
 	while (words > 0 && ((((uintptr_t)dst) | ((uintptr_t)src)) & 15)) {
 		*dst++ = *src++;
 		words--;
@@ -109,6 +114,13 @@ void vfpu_memcpy(void *dst, const void *src, unsigned bytes)
 	// VFPU quad loads fault on the uncached alias. ARM7-on-ME uses that alias
 	// for MMU RAM, and Tetris DMA copies main memory through this helper.
 	if (vfpu_uncached(dst) || vfpu_uncached(src)) {
+		memcpy(dst, src, bytes);
+		return;
+	}
+
+	// Quad loads need both pointers on the same 16-byte phase. Otherwise the
+	// head loop below would copy the whole block one byte at a time.
+	if ((((uintptr_t)dst) ^ ((uintptr_t)src)) & 15) {
 		memcpy(dst, src, bytes);
 		return;
 	}

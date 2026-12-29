@@ -15,7 +15,9 @@ extern MMU_struct_new MMU_new_storage;
 extern MMU_struct_timing MMU_timing_storage;
 extern _KEY1 enc;
 
+#ifdef PSPNDS_ARM7_ON_ME
 volatile int pspnds_mmu_uncached_flag = 0;
+#endif
 
 static int in_range(uintptr_t raw, void *storage, unsigned size)
 {
@@ -75,11 +77,15 @@ extern "C" void pspnds_mmu_rebind(void)
 
 extern "C" void pspnds_mmu_set_uncached(int enable)
 {
+#ifdef PSPNDS_ARM7_ON_ME
 	enable = enable ? 1 : 0;
 	if (pspnds_mmu_uncached_flag == enable)
 		return;
 	pspnds_mmu_uncached_flag = enable;
 	pspnds_mmu_rebind();
+#else
+	(void)enable;
+#endif
 }
 
 #endif

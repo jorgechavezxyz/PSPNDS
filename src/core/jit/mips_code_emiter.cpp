@@ -7,7 +7,7 @@
 //THE EMITER IS TAKEN FROM NULLDC PSP
 //CODE FROM Hlide AND Skmpt
 
-#define CODE_SIZE   (2*1024*1024)
+#define CODE_SIZE   ARM_JIT_CODE_SIZE
 
 u32 LastAddr = 0;
 
@@ -89,6 +89,9 @@ void make_address_range_executable(u32 address_start, u32 address_end)
 		__builtin_allegrex_cache(0x08, address_start);
 	}
 }
+
+unsigned int pspnds_jit_full_resets = 0;
+unsigned int pspnds_jit_code_bytes() { return LastAddr; }
 
 void resetCodeCache(){
     memset(CodeCache, 0, CODE_SIZE);

@@ -219,11 +219,11 @@ static u32 charge_thumb(u32 opcode, u32 pc)
 		if (op == 0x2 || op == 0x3 || op == 0x4 || op == 0x7)
 			return 2;
 		if (op == 0xD) {
-			u32 rs = (opcode >> 3) & 0xF;
-			u32 v = reg_live(PROCNUM, rs & 7);
-			if (rs & 8)
-				v = reg_pc(PROCNUM, rs, pc, 1);
-			u32 c = (PROCNUM == 1) ? 3 : 1;
+			// MUL only takes low registers. Bit 6 belongs to the opcode.
+			if (PROCNUM == 1)
+				return 4;
+			u32 v = reg_live(PROCNUM, (opcode >> 3) & 7);
+			u32 c = 1;
 			v >>= 8;
 			if (v == 0 || v == 0xFFFFFF) return c + 1;
 			v >>= 8;
@@ -479,4 +479,40 @@ bool arm_jit_native_supported_thumb(u32 opcode)
 	if (top == 0xE || top == 0xF)
 		return true;
 	return false;
+}
+
+template<int PROCNUM, int SIZE, MMU_ACCESS_DIRECTION DIR>
+static u32 charge_access(u32 adr, u32 alu)
+{
+	return MMU_aluMemAccessCycles<PROCNUM, SIZE, DIR>(alu, adr);
+}
+
+template<int PROCNUM, int THUMB, int MOVE_PC>
+static u32 finish_block(u32 execute)
+{
+	armcpu_t &cpu = PROCNUM ? NDS_ARM7 : NDS_ARM9;
+	const u32 next = cpu.next_instruction;
+	if (MOVE_PC)
+		cpu.instruct_adr = next;
+	const u32 fetch = (THUMB && PROCNUM == 1) ? MMU_codeFetchCycles<PROCNUM, 16>(next)
+		: MMU_codeFetchCycles<PROCNUM, 32>(THUMB ? next & 0xFFFFFFFE : next);
+	return MMU_fetchExecuteCycles<PROCNUM>(execute, fetch);
+}
+
+ArmJitChargeFn arm_jit_charge_fn(u32 proc, u32 bits, bool load)
+{
+#define SIZES(P, D) (bits == 32 ? charge_access<P, 32, D> : bits == 16 ? charge_access<P, 16, D> : charge_access<P, 8, D>)
+	if (proc)
+		return load ? SIZES(1, MMU_AD_READ) : SIZES(1, MMU_AD_WRITE);
+	return load ? SIZES(0, MMU_AD_READ) : SIZES(0, MMU_AD_WRITE);
+#undef SIZES
+}
+
+ArmJitFinishFn arm_jit_finish_fn(u32 proc, u32 thumb, bool move_pc)
+{
+	static const ArmJitFinishFn table[2][2][2] = {
+		{ { finish_block<0, 0, 0>, finish_block<0, 0, 1> }, { finish_block<0, 1, 0>, finish_block<0, 1, 1> } },
+		{ { finish_block<1, 0, 0>, finish_block<1, 0, 1> }, { finish_block<1, 1, 0>, finish_block<1, 1, 1> } },
+	};
+	return table[proc][thumb][move_pc];
 }

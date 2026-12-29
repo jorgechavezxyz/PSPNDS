@@ -1,8 +1,5 @@
 #include "sound.h"
 #include "me_audio.h"
-#include "vfpu_ops.h"
-
-#include <string.h>
 
 static bool s_mute = false;
 static bool s_ready = false;
@@ -20,36 +17,26 @@ static void psp_sound_deinit()
 	s_ready = false;
 }
 
+// The samples go out through psp_sound_fetch(), so there is never room for more here.
 static void psp_sound_update(s16 *buffer, u32 num_samples)
 {
-	if (!s_ready || !buffer || num_samples == 0)
-		return;
-	int16_t processed[1024 * 2] __attribute__((aligned(16)));
-	u32 remaining = num_samples;
-	s16 *cursor = buffer;
-	while (remaining > 0) {
-		int chunk = remaining > 1024 ? 1024 : (int)remaining;
-		vfpu_audio_process(processed, cursor, chunk, s_mute ? 1 : 0);
-		me_audio_submit(processed, chunk);
-		cursor += chunk * 2;
-		remaining -= (u32)chunk;
-	}
+	(void)buffer;
+	(void)num_samples;
 }
 
 static u32 psp_sound_space()
 {
-	int space = me_audio_space();
-	return space > 0 ? (u32)space : 0;
+	return 0;
 }
 
 static void psp_sound_mute()
 {
-	s_mute = true;
+	psp_sound_set_mute(true);
 }
 
 static void psp_sound_unmute()
 {
-	s_mute = false;
+	psp_sound_set_mute(false);
 }
 
 static void psp_sound_volume(int volume)
@@ -59,14 +46,16 @@ static void psp_sound_volume(int volume)
 
 static void psp_sound_clear()
 {
+	me_audio_clear();
 }
 
+// Called for each DS line with the samples the core mixed for it.
 static void psp_sound_fetch(s16 *sampleBuffer, size_t sampleCount, ESynchMode synchMode, ISynchronizingAudioBuffer *theSynchronizer)
 {
-	(void)sampleBuffer;
-	(void)sampleCount;
 	(void)synchMode;
 	(void)theSynchronizer;
+	if (s_ready)
+		me_audio_submit(sampleBuffer, (int)sampleCount);
 }
 
 static size_t psp_sound_post(s16 *postProcessBuffer, size_t requestedSampleCount, ESynchMode synchMode, ISynchronizingAudioBuffer *theSynchronizer)
@@ -96,6 +85,7 @@ SoundInterface_struct SNDPSP = {
 void psp_sound_set_mute(bool mute)
 {
 	s_mute = mute;
+	me_audio_mute(mute);
 }
 
 bool psp_sound_muted()

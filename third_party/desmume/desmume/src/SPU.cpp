@@ -105,6 +105,7 @@ static const u16 adpcmtbl[89] =
 
 static s32 precalcdifftbl[89][16];
 static u8 precalcindextbl[89][8];
+static void SPU_InitAdpcmSteps();
 static u16 catmullrom_lut[CATMULLROM_INTERPOLATION_RESOLUTION][4];
 static u16 cos_lut[COSINE_INTERPOLATION_RESOLUTION];
 
@@ -112,7 +113,12 @@ static const double ARM7_CLOCK = 33513982;
 
 static const double samples_per_hline = (DESMUME_SAMPLE_RATE / 59.8261f) / 263.0f;
 
-static double _samples = 0;
+// Samples owed to the output, in units of 2^-22. samples_per_hline comes from a float
+// a little under 4, so it is a whole number of these, and nothing is lost by not
+// adding doubles, which the PSP has to do in software.
+static const u32 SAMPLES_ONE = 1 << 22;
+static const u32 samples_per_hline_fixed = (u32)(samples_per_hline * SAMPLES_ONE);
+static u32 _samples = 0;
 int spu_core_samples = 0;
 
 template<typename T>
@@ -243,6 +249,7 @@ int SPU_Init(int coreid, int newBufferSizeBytes)
 			precalcindextbl[j][i] = (u8)idx;
 		}
 	}
+	SPU_InitAdpcmSteps();
 
 	SPU_SetSynchMode(CommonSettings.SPU_sync_mode, CommonSettings.SPU_sync_method);
 
@@ -1516,6 +1523,342 @@ static void SPU_MixAudio_Advanced(bool actuallyMix, SPU_struct *SPU, int length)
 	SPU->sndbuf[1] = samp0[1];
 }
 
+//-----------------------------------------------------------------------------
+// Same results as SPU_MixAudio_Advanced(), a channel at a time instead of a sample
+// at a time. Handles cosine interpolation with no muted channels, which is all
+// PSPNDS uses. Anything else goes to the function above.
+
+#define SPU_BLOCK 4
+
+// ADPCM decoding in one lookup: the sample difference times 256, plus the next step
+// index. Rows past 88, which only a damaged header asks for, repeat the last one.
+static s32 adpcmsteptbl[128][16];
+
+static void SPU_InitAdpcmSteps()
+{
+	for (int j = 0; j < 128; j++)
+	{
+		const int row = std::min(j, 88);
+		for (int i = 0; i < 16; i++)
+			adpcmsteptbl[j][i] = precalcdifftbl[row][i] * 256 + precalcindextbl[row][i & 7];
+	}
+}
+
+// Advances a playing channel by count output samples and stores them in out, before
+// volume and pan. MAINMEM: every sample it can read is in main memory.
+// Kept out of line, so that each one gets the registers to itself.
+template<int FORMAT, bool MAINMEM>
+static void __attribute__((noinline)) SPU_RenderChannel(SPU_struct *SPU, channel_struct *chan, s32 *out, int count)
+{
+	const u8 *mem = MMU.MAIN_MEM;
+	const u32 mask = (FORMAT == 1) ? _MMU_MAIN_MEM_MASK16 : _MMU_MAIN_MEM_MASK;
+	const u32 addr = chan->addr;
+	const u32 incInt = chan->sampincInt;
+	const u32 incFrac = chan->sampincFrac;
+	const s32 total = chan->totlength_shifted;
+	const s32 loopPos = chan->loopstart << 3;
+	s16 *const pcm = chan->pcm16b;
+	const s32 *const end = out + count * 2;
+	u32 frac = chan->sampcntFrac;
+	s32 cnt = chan->sampcntInt;
+	s32 index = chan->index;
+	u32 offs = chan->pcm16bOffs;
+	s32 before = pcm[(offs - 1) % SPUINTERPOLATION_TAPS];
+	s32 now = pcm[offs % SPUINTERPOLATION_TAPS];
+
+	do
+	{
+		u32 skip = incInt + (frac >= (u32)-incFrac); // as AddAndReturnCarry()
+		frac += incFrac;
+		while (skip--)
+		{
+			s32 data = 0;
+			if (FORMAT == 0)
+			{
+				if (cnt >= 0)
+					data = (MAINMEM ? (s8)mem[(addr + cnt) & mask] : read_s8(addr + cnt)) << 8;
+			}
+			else if (FORMAT == 1)
+			{
+				if (cnt >= 0)
+					data = MAINMEM ? (s16)T1ReadWord_guaranteedAligned((void *)mem, (addr + cnt * 2) & mask) : read16(addr + cnt * 2);
+			}
+			else if (FORMAT == 2)
+			{
+				if (cnt >= 8)
+				{
+					if (cnt == loopPos)
+					{
+						chan->loop_pcm16b = now;
+						chan->loop_index = index;
+					}
+					const u32 at = addr + (cnt >> 1);
+					const u32 bits = (u32)(MAINMEM ? mem[at & mask] : read08(at)) >> ((cnt & 1) * 4);
+					const s32 step = adpcmsteptbl[index][bits & 0xF];
+					data = now + (step >> 8);
+					index = step & 0xFF;
+					if (data > 0x7FFF) data = 0x7FFF;
+					else if (data < -0x8000) data = -0x8000;
+				}
+			}
+			else
+			{
+				data = FetchPSGData(chan, cnt);
+			}
+			offs++;
+			before = now;
+			now = data;
+			pcm[offs % SPUINTERPOLATION_TAPS] = data;
+			cnt++;
+			if (FORMAT != 3 && cnt >= total)
+			{
+				chan->sampcntInt = cnt;
+				chan->pcm16bOffs = offs;
+				chan->index = index;
+				TestForLoop<FORMAT>(SPU, chan);
+				cnt = chan->sampcntInt;
+				index = chan->index;
+				now = pcm[offs % SPUINTERPOLATION_TAPS]; // an ADPCM loop puts back an old one
+				if (chan->status == CHANSTAT_STOPPED)
+				{
+					// Silence for the rest of this output sample, which still counts.
+					// After it, the channel puts out nothing and keeps its state.
+					for (; skip; skip--)
+					{
+						offs++;
+						before = now;
+						now = 0;
+						pcm[offs % SPUINTERPOLATION_TAPS] = 0;
+						cnt++;
+					}
+					count = 0;
+					break;
+				}
+			}
+		}
+		*out = (FORMAT == 3) ? now : before + ((now - before) * (s32)cos_lut[frac >> (32 - COSINE_INTERPOLATION_RESOLUTION_BITS)] >> 16);
+		out += 2;
+	} while (count && out != end);
+
+	for (; out != end; out += 2)
+		*out = 0;
+	chan->sampcntInt = cnt;
+	chan->sampcntFrac = frac;
+	chan->pcm16bOffs = offs;
+	chan->index = index;
+}
+
+static FORCEINLINE void SPU_RenderChannel(SPU_struct *SPU, channel_struct *chan, s32 *out, int count)
+{
+	// The furthest a sample can be from the start. Registers may change while playing,
+	// so this does not trust the length alone. Two bytes a sample is the largest format.
+	const u32 furthest = std::max(std::max(chan->sampcntInt, 0), chan->totlength_shifted);
+	const bool mainmem = (chan->addr >> 24) == 0x02 && furthest < 0x00800000
+		&& chan->addr + (furthest + (chan->sampincInt + 1) * count) * 2 < 0x03000000;
+
+	switch (chan->format)
+	{
+		case 0: mainmem ? SPU_RenderChannel<0,true>(SPU, chan, out, count) : SPU_RenderChannel<0,false>(SPU, chan, out, count); break;
+		case 1: mainmem ? SPU_RenderChannel<1,true>(SPU, chan, out, count) : SPU_RenderChannel<1,false>(SPU, chan, out, count); break;
+		case 2: mainmem ? SPU_RenderChannel<2,true>(SPU, chan, out, count) : SPU_RenderChannel<2,false>(SPU, chan, out, count); break;
+		default: SPU_RenderChannel<3,false>(SPU, chan, out, count); break;
+	}
+}
+
+// True when no channel can read, within the next count samples, what a capture writes
+// in that time. Games make reverb by playing a capture buffer back, so this matters.
+static bool SPU_CaptureIsApart(const SPU_struct *SPU, channel_struct *const *playing, int channels, int count)
+{
+	const u32 mask = _MMU_MAIN_MEM_MASK;
+	for (int c = 0; c < 2; c++)
+	{
+		const SPU_struct::REGS::CAP &cap = SPU->regs.cap[c];
+		if (!cap.runtime.running)
+			continue;
+		const u32 written = (SPU->channels[1 + 2 * c].sampincInt + 1) * count * 2;
+		const u32 to = cap.runtime.curdad;
+		if ((to >> 24) != 0x02 || to + written >= cap.runtime.maxdad)
+			return false;
+		for (int i = 0; i < channels; i++)
+		{
+			const channel_struct &chan = *playing[i];
+			if (chan.format == 3)
+				continue;
+			const s32 ahead = (chan.sampincInt + 1) * count;
+			if ((chan.addr >> 24) != 0x02 || chan.sampcntInt + ahead >= chan.totlength_shifted)
+				return false;
+			const s32 pos = std::max<s32>(chan.sampcntInt, 0);
+			const u32 from = chan.addr + (chan.format == 0 ? pos : chan.format == 1 ? pos * 2 : pos >> 1);
+			if (((from - to) & mask) < written || ((to - from) & mask) < (u32)ahead * 2 + 2)
+				return false;
+		}
+	}
+	return true;
+}
+
+static FORCEINLINE void SPU_CaptureSample(SPU_struct *SPU, int which, s32 value)
+{
+	SPU_struct::REGS::CAP &cap = SPU->regs.cap[which];
+	const channel_struct &srcChan = SPU->channels[1 + 2 * which];
+	SPUFifo &fifo = cap.runtime.fifo;
+	u32 todo = srcChan.sampincInt + AddAndReturnCarry(&cap.runtime.sampcntFrac, srcChan.sampincFrac);
+	cap.runtime.sampcntInt += todo;
+	while (todo--)
+	{
+		// Captures come out 16 samples late. See SPU_MixAudio_Advanced().
+		if (fifo.size < 16)
+		{
+			fifo.enqueue(value);
+			continue;
+		}
+		fifo.head = (fifo.head + 1) & 15;
+		const s16 sample = fifo.buffer[fifo.head];
+		fifo.buffer[fifo.tail] = value;
+		fifo.tail = (fifo.tail + 1) & 15;
+
+		u32 multiplier;
+		if (cap.bits8)
+		{
+			_MMU_write08<1,MMU_AT_DMA>(cap.runtime.curdad, (s8)(sample >> 8));
+			cap.runtime.curdad++;
+			multiplier = 4;
+		}
+		else
+		{
+			_MMU_write16<1,MMU_AT_DMA>(cap.runtime.curdad, sample);
+			cap.runtime.curdad += 2;
+			multiplier = 2;
+		}
+		if (cap.runtime.curdad >= cap.runtime.maxdad)
+		{
+			cap.runtime.curdad = cap.dad;
+			cap.runtime.sampcntInt -= cap.len * multiplier;
+		}
+	}
+}
+
+// Fills sndbuf. Returns false, with nothing changed, when it cannot do the job.
+static bool SPU_MixAudio_Blocks(SPU_struct *SPU, int length)
+{
+	if (CommonSettings.spuInterpolationMode != SPUInterpolation_Cosine)
+		return false;
+
+	channel_struct *playing[16];
+	u8 number[16];
+	int channels = 0;
+	for (int i = 0; i < 16; i++)
+	{
+		if (SPU->channels[i].status != CHANSTAT_PLAY)
+			continue;
+		if (CommonSettings.spu_muteChannels[i])
+			return false;
+		number[channels] = i;
+		playing[channels++] = &SPU->channels[i];
+	}
+
+	const SPU_struct::REGS &regs = SPU->regs;
+	const bool capturing = regs.cap[0].runtime.running || regs.cap[1].runtime.running;
+	s32 *buf = SPU->sndbuf;
+
+	if (!channels && !capturing)
+	{
+		for (int i = 0; i < length * 2; i++)
+			buf[i] = 0;
+		return true;
+	}
+
+	for (int done = 0; done < length; )
+	{
+		int n = std::min(length - done, SPU_BLOCK);
+		if (n > 1 && capturing && !SPU_CaptureIsApart(SPU, playing, channels, n))
+			n = 1;
+
+		s32 mix[SPU_BLOCK * 2];         // left, right
+		s32 direct[2][SPU_BLOCK * 2];   // channels 1 and 3 alone, for the output selector
+		s32 raw[4 * SPU_BLOCK];     // channels 0-3 before volume, for captures
+		for (int k = 0; k < n * 2; k++)
+			mix[k] = direct[0][k] = direct[1][k] = 0;
+		if (capturing)
+			memset(raw, 0, sizeof(raw));
+
+		for (int c = 0; c < channels; c++)
+		{
+			channel_struct *chan = playing[c];
+			if (chan->status != CHANSTAT_PLAY)
+				continue; // ended in the block before
+			const u32 num = number[c];
+			s32 out[SPU_BLOCK * 2]; // every other one, to walk along with mix
+			SPU_RenderChannel(SPU, chan, out, n);
+
+			// 127 means full volume, so it counts as 128. See spumuldiv7().
+			const u32 divide = volume_shift[chan->volumeDiv];
+			const s32 vol = chan->vol + (chan->vol == 127);
+			const s32 right = chan->pan + (chan->pan == 127);
+			const s32 left = (127 - chan->pan) + (chan->pan == 0);
+			s32 *to = mix;
+			if (num < 4)
+			{
+				if (capturing)
+					for (int k = 0; k < n; k++)
+						raw[num * SPU_BLOCK + k] = out[k * 2] >> divide;
+				if (num & 1)
+				{
+					s32 *alone = direct[num >> 1];
+					for (int k = 0; k < n * 2; k += 2)
+					{
+						const s32 v = ((out[k] * vol) >> 7) >> divide;
+						alone[k] = (v * left) >> 7;
+						alone[k + 1] = (v * right) >> 7;
+					}
+					if ((num == 1) ? regs.ctl_ch1bypass : regs.ctl_ch3bypass)
+						continue;
+				}
+			}
+			if (!vol)
+				continue;
+			for (int k = 0; k < n * 2; k += 2)
+			{
+				const s32 v = ((out[k] * vol) >> 7) >> divide;
+				to[k] += (v * left) >> 7;
+				to[k + 1] += (v * right) >> 7;
+			}
+		}
+
+		const u8 select[2] = { regs.ctl_left, regs.ctl_right };
+		for (int side = 0; side < 2; side++)
+		{
+			s32 *to = buf + done * 2 + side;
+			for (int k = 0; k < n; k++, to += 2)
+			{
+				if (select[side] == 0)
+					*to = mix[k * 2 + side];
+				else
+					*to = ((select[side] & 1) ? direct[0][k * 2 + side] : 0) + ((select[side] & 2) ? direct[1][k * 2 + side] : 0);
+			}
+		}
+
+		if (capturing)
+		{
+			for (int k = 0; k < n; k++)
+			{
+				for (int c = 0; c < 2; c++)
+				{
+					if (!regs.cap[c].runtime.running)
+						continue;
+					s32 value;
+					if (regs.cap[c].source == 0)
+						value = mix[k * 2 + c];
+					else
+						value = raw[c * 2 * SPU_BLOCK + k] + (regs.cap[c].add ? raw[(c * 2 + 1) * SPU_BLOCK + k] : 0);
+					SPU_CaptureSample(SPU, c, MinMax(value, -0x8000, 0x7FFF));
+				}
+			}
+		}
+		done += n;
+	}
+	return true;
+}
+
 //ENTER
 static void SPU_MixAudio(bool actuallyMix, SPU_struct *SPU, int length)
 {
@@ -1538,7 +1881,8 @@ static void SPU_MixAudio(bool actuallyMix, SPU_struct *SPU, int length)
 	//if it isnt much slower then we should refactor everything to be simpler, once it is working
 	if (advanced && SPU == SPU_core)
 	{
-		SPU_MixAudio_Advanced(actuallyMix, SPU, length);
+		if (!SPU_MixAudio_Blocks(SPU, length))
+			SPU_MixAudio_Advanced(actuallyMix, SPU, length);
 	}
 	else
 	{
@@ -1629,9 +1973,9 @@ void SPU_Emulate_core()
 	bool needToMix = true;
 	SoundInterface_struct *soundProcessor = SPU_SoundCore();
 	
-	_samples += samples_per_hline;
-	spu_core_samples = (int)(_samples);
-	_samples -= spu_core_samples;
+	_samples += samples_per_hline_fixed;
+	spu_core_samples = (int)(_samples / SAMPLES_ONE);
+	_samples %= SAMPLES_ONE;
 	
 	// We don't need to mix audio for Dual Synch/Asynch mode since we do this
 	// later in SPU_Emulate_user(). Disable mixing here to speed up processing.
@@ -1948,7 +2292,7 @@ void spu_savestate(EMUFILE &os)
 		os.write_u8(chan.keyon);
 	}
 
-	os.write_doubleLE(_samples);
+	os.write_doubleLE((double)_samples / SAMPLES_ONE);
 
 	os.write_u8(spu->regs.mastervol);
 	os.write_u8(spu->regs.ctl_left);
@@ -2064,7 +2408,9 @@ bool spu_loadstate(EMUFILE &is, int size)
 
 	if (version >= 2)
 	{
-		is.read_doubleLE(_samples);
+		double owed = 0;
+		is.read_doubleLE(owed);
+		_samples = (owed > 0 && owed < 1) ? (u32)(owed * SAMPLES_ONE) : 0;
 	}
 
 	if (version >= 4)

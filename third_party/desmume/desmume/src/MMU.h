@@ -37,13 +37,36 @@
 #ifdef HAVE_JIT
 #include "arm_jit.h"
 #ifdef PSP
+// Drop compiled code covering a write. words is 2 for a 32-bit write, else 1.
+// A narrow write to the upper half of a word also hits the ARM instruction that
+// starts one slot earlier. adr must already be masked to 28 bits.
+static FORCEINLINE void pspnds_jit_invalidate(u32 proc, u32 adr, int words)
+{
+	uintptr_t *page = JIT.JIT_MEM[proc][adr >> 14];
+	if (!page)
+		return;
+	uintptr_t *slot = &page[(adr & 0x3FFE) >> 1];
+	const bool half = words <= 1 && (adr & 2);
+	const uintptr_t second = words > 1 ? slot[1] : half ? slot[-1] : 0;
+	if (slot[0] | second)
+	{
+		slot[0] = 0;
+		if (words > 1)
+			slot[1] = 0;
+		else if (half)
+			slot[-1] = 0;
+		// Every instruction inside a group has a non-empty slot, so a write to one
+		// always gets here.
+		if (pspnds_jit_groups)
+			pspnds_jit_break_groups(proc, adr);
+	}
+	if (pspnds_jit_lookback)
+		pspnds_jit_invalidate_back(proc, adr);
+}
+
 static FORCEINLINE void pspnds_jit_invalidate_main(u32 addr, u32 mask, int words)
 {
-	uintptr_t *slot = &JIT.MAIN_MEM[(addr & mask) >> 1];
-	if (slot[0])
-		slot[0] = 0;
-	if (words > 1 && slot[1])
-		slot[1] = 0;
+	pspnds_jit_invalidate(0, 0x02000000 | (addr & mask), words);
 }
 #endif
 #endif

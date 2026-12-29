@@ -14,7 +14,13 @@ struct MMU_struct_timing;
 extern struct MMU_struct MMU_storage;
 extern struct MMU_struct_new MMU_new_storage;
 extern struct MMU_struct_timing MMU_timing_storage;
+// Every MMU access goes through these helpers, so the alias is only selectable
+// in builds that put ARM7 on the Media Engine.
+#ifdef PSPNDS_ARM7_ON_ME
 extern volatile int pspnds_mmu_uncached_flag;
+#else
+enum { pspnds_mmu_uncached_flag = 0 };
+#endif
 
 static inline struct MMU_struct *pspnds_mmu(void)
 {

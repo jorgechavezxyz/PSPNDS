@@ -37,6 +37,12 @@
 #include "NDSSystem.h"
 #include "matrix.h"
 #ifdef PSP
+#include "../../../../src/core/emu.h"
+#include "../../../../src/core/gpu2d_dirty.h"
+#include "../../../../src/frontend/psp/ge_render2d.h"
+#include "../../../../src/frontend/psp/ge_render3d.h"
+#endif
+#ifdef PSP
 #include "vfpu_ops.h"
 #include "psp_mmu.h"
 #include <stdint.h>
@@ -812,6 +818,11 @@ void GPUEngineBase::_RenderLine_Clear(GPUEngineCompositorInfo &compInfo)
 
 void GPUEngineBase::SetupBuffers()
 {
+#ifdef PSP
+	// Lines the CPU draws are reset one at a time then.
+	if (ge2d_enabled())
+		return;
+#endif
 	memset(this->_renderLineLayerIDNative, GPULayerID_Backdrop, GPU_FRAMEBUFFER_NATIVE_WIDTH * GPU_FRAMEBUFFER_NATIVE_HEIGHT);
 	
 	memset(this->_sprAlpha, 0, GPU_FRAMEBUFFER_NATIVE_WIDTH * GPU_FRAMEBUFFER_NATIVE_HEIGHT);
@@ -3262,6 +3273,9 @@ void GPUEngineBase::REG_DISPx_pack_test()
 
 void GPUEngineBase::ParseAllRegisters()
 {
+#ifdef PSP
+	ge2d_note_all(); // after a reset or a loaded state
+#endif
 	this->ParseReg_DISPCNT();
 	// No need to call ParseReg_BGnCNT(), since it is already called by ParseReg_DISPCNT().
 	
@@ -5527,6 +5541,29 @@ void GPUSubsystem::AsyncSetupEngineBuffersFinish()
 	this->_asyncEngineBufferSetupIsRunning = false;
 }
 
+#ifdef PSP
+#include "gpu2d_lines.h"
+
+// Hands a line to the GE. False when the CPU has to draw it.
+template <typename ENGINE>
+static bool Ge2dTakeLine(ENGINE *engine, const int engineID, const size_t l)
+{
+	if (!ge2d_enabled())
+		return false;
+	const bool taken = engine->GetEnableStateApplied() && engine->GeGatherLine(l);
+	g_ge2dDirty.clock++;
+	if (taken)
+		return true;
+	Ge2dState state;
+	memset(&state, 0, sizeof(state));
+	state.cpu = 1;
+	state.display = engine->GetTargetDisplay()->GetDisplayID();
+	ge2d_line(engineID, l, state);
+	engine->GeResetLine(l);
+	return false;
+}
+#endif
+
 void GPUSubsystem::RenderLine(const size_t l)
 {
 	if (!this->_frameNeedsFinish)
@@ -5570,15 +5607,38 @@ void GPUSubsystem::RenderLine(const size_t l)
 			this->_display[NDSDisplayID_Main]->ClearAllLinesToNative();
  			this->_display[NDSDisplayID_Touch]->ClearAllLinesToNative();
 			this->UpdateRenderProperties();
+#ifdef PSP
+			if (ge2d_enabled())
+				ge2d_begin_frame();
+#endif
 		}
 	}
 	
+#ifdef PSP
+	bool repeated[2] = { false, false };
+#endif
 	if (!this->_willFrameSkip)
 	{
+#ifdef PSP
+		// A line that shows the same as in the frame before also has the same states.
+		repeated[GPUEngineID_Main] = ge2d_enabled() && !isDisplayCaptureNeeded && this->_engineMain->GeRepeatLine(l);
+		repeated[GPUEngineID_Sub] = ge2d_enabled() && this->_engineSub->GeRepeatLine(l);
+		if (!repeated[GPUEngineID_Main])
+#endif
 		this->_engineMain->UpdateRenderStates(l);
+#ifdef PSP
+		if (!repeated[GPUEngineID_Sub])
+#endif
 		this->_engineSub->UpdateRenderStates(l);
 	}
 	
+#ifdef PSP
+	if (repeated[GPUEngineID_Main] || (!this->_willFrameSkip && Ge2dTakeLine(this->_engineMain, GPUEngineID_Main, l)))
+	{
+		// Drawn after the last line.
+	}
+	else
+#endif
 	if ( (isFramebufferRenderNeeded[GPUEngineID_Main] || this->_engineMain->IsForceBlankSet() || isDisplayCaptureNeeded) && !this->_willFrameSkip )
 	{
 		// GPUEngineA:WillRender3DLayer() and GPUEngineA:WillCapture3DLayerDirect() both rely on register
@@ -5596,6 +5656,9 @@ void GPUSubsystem::RenderLine(const size_t l)
 		
 		if (need3DCaptureFramebuffer || need3DDisplayFramebuffer)
 		{
+#ifdef PSP
+			ge3d_fetch();
+#endif
 			if (CurrentRenderer->GetRenderNeedsFinish())
 			{
 				CurrentRenderer->RenderFinish();
@@ -5621,12 +5684,24 @@ void GPUSubsystem::RenderLine(const size_t l)
 				this->_engineMain->RenderLine<NDSColorFormat_BGR888_Rev>(l);
 				break;
 		}
+#ifdef PSP
+		// Captured lines go straight into VRAM.
+		if (isDisplayCaptureNeeded)
+			ge2d_note_all();
+#endif
 	}
 	else
 	{
 		this->_engineMain->UpdatePropertiesWithoutRender(l);
 	}
 	
+#ifdef PSP
+	if (repeated[GPUEngineID_Sub] || (!this->_willFrameSkip && Ge2dTakeLine(this->_engineSub, GPUEngineID_Sub, l)))
+	{
+		// Drawn after the last line.
+	}
+	else
+#endif
 	if ( (isFramebufferRenderNeeded[GPUEngineID_Sub] || this->_engineSub->IsForceBlankSet()) && !this->_willFrameSkip)
 	{
 		switch (this->_engineSub->GetTargetDisplay()->GetColorFormat())
@@ -5684,6 +5759,15 @@ void GPUSubsystem::RenderLine(const size_t l)
 			this->_displayInfo.backlightIntensity[NDSDisplayID_Main]  = this->_display[NDSDisplayID_Main]->GetBacklightIntensityTotal()  / 263.0f;
 			this->_displayInfo.backlightIntensity[NDSDisplayID_Touch] = this->_display[NDSDisplayID_Touch]->GetBacklightIntensityTotal() / 263.0f;
 			
+#ifdef PSP
+			// The GE applies master brightness to the lines it draws.
+			for (int d = 0; ge2d_enabled() && d < 2; d++)
+			{
+				if (ge2d_display_complete(d))
+					this->_displayInfo.needApplyMasterBrightness[d] = false;
+			}
+#endif
+			
 			if (this->_willPostprocessDisplays)
 			{
 				this->PostprocessDisplay(NDSDisplayID_Main,  this->_displayInfo);
@@ -5695,6 +5779,11 @@ void GPUSubsystem::RenderLine(const size_t l)
 				this->ResolveDisplayToCustomFramebuffer(NDSDisplayID_Main,  this->_displayInfo);
 				this->ResolveDisplayToCustomFramebuffer(NDSDisplayID_Touch, this->_displayInfo);
 			}
+			
+#ifdef PSP
+			if (ge2d_enabled())
+				ge2d_end_frame(this->_displayInfo.nativeBuffer16);
+#endif
 			
 			this->AsyncSetupEngineBuffersStart();
 		}

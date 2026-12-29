@@ -31,12 +31,15 @@ u32  emit_SlideDelay();
 void make_address_range_executable(u32 address_start, u32 address_end);
 
 void resetCodeCache();
+// Bytes of generated code now, and how often the cache was full and started over.
+unsigned int pspnds_jit_code_bytes();
+extern unsigned int pspnds_jit_full_resets;
 
 void* emit_GetPtr();
 u32   emit_getPointAdr();
 u32   emit_getCurrAdr();
 u32   GetFreeSpace();
 extern u8 CodeCache[];
-enum { ARM_JIT_CODE_SIZE = 2 * 1024 * 1024 };
+enum { ARM_JIT_CODE_SIZE = 3 * 1024 * 1024 };
 
 #endif

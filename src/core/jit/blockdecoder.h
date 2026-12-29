@@ -9,10 +9,17 @@
 
 #define _REG_NUM(i, n)		((i>>(n))&0x7)
 
-#define RCPU   psp_k0
+#include "psp_emit.h"
+// Units keep the CPU in a saved register, see arm_jit_run.S.
+extern psp_gpr_t jit_rcpu;
+#define RCPU   jit_rcpu
+// Added to the cost of an access that may need the scheduler: ends the run.
+#define JIT_LINK_STOP (1u << 20)
 #define RCYC   psp_s0
 
-static uint32_t block_procnum;
+// CPU being compiled. One variable for every file, or blockdecoder.cpp keeps
+// its own zero and emits ARM9 addresses into ARM7 blocks.
+extern uint32_t block_procnum;
 
 #define _ARMPROC (block_procnum ? NDS_ARM7 : NDS_ARM9)
 
@@ -195,6 +202,7 @@ class block{
             noReadWriteOP = true;
             uses_flags = false;
             manualPrefetch = false;
+            charge = CHARGE_NONE;
             branch_addr = 0;
             
             for (int i = 0; i < 16; ++i){
@@ -219,6 +227,14 @@ class block{
         template<int PROCNUM>
         void emitArmBranch();    
 
+        // Body of a group: emits the one decoded instruction. The flags stay in gp
+        // until emitGroupEnd() writes them back.
+        void emitGroupBegin();
+        template<int PROCNUM>
+        void emitGroupOp(bool thumb_op);
+        // Returns whether gp holds the flags.
+        bool emitGroupEnd();
+
         void optimize_basicblock();
         void optimize_basicblockThumb();
 
@@ -226,6 +242,11 @@ class block{
         bool uses_flags = false;
         bool manualPrefetch = false;
         bool onlyITP = true;
+
+        // The emitted load or store also works out its cost and leaves it at 32(sp).
+        // CHARGE_ROTATED: DeSmuME charges some 32-bit loads for the address (adr & 3) * 8.
+        enum Charge { CHARGE_NONE, CHARGE_ADDRESS, CHARGE_ROTATED };
+        Charge charge = CHARGE_NONE;
 
         u32 branch_addr = 0;
         u32 start_addr = 0;

@@ -1570,6 +1570,16 @@ public:
 	void ParseAllRegisters();
 	
 	void UpdatePropertiesWithoutRender(const u16 l);
+#ifdef PSP
+	// GE 2D renderer: see src/core/gpu2d_lines.h.
+	bool GeGatherLine(const size_t l);
+	bool GeRepeatLine(const size_t l);
+	void GeResetLine(const size_t l);
+	void _GeLineText(const BGLayerInfo &bg, const size_t l, u8 *row8, u16 *row16);
+	bool _GeSetupLayers(const size_t l);
+	bool _GeTextRow(const int i, const size_t l);
+	bool _GeLineSprites(GPUEngineCompositorInfo &compInfo, u32 &used, bool &direct);
+#endif
 	void LastLineProcess();
 	
 	IOREG_BG2X savedBG2X;

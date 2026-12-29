@@ -756,10 +756,18 @@ u32 armcpu_exec()
 		if (!f)
 			return arm_jit_compile<PROCNUM>();
 #ifdef PSP
-		if (arm_jit_is_native((uintptr_t)f))
-			return arm_jit_call_native(f);
-#endif
+		if (pspnds_jit_units)
+		{
+			// The other CPU may run next, at the time this one started.
+			const u64 now = nds_timer;
+			const u32 cycles = (u32)arm_jit_run(f, 0, 1, (u32)now, &arm_jit_env[PROCNUM]) >> PROCNUM;
+			nds_timer = now;
+			return cycles;
+		}
+		return arm_jit_invoke<false>(f, 0, ARMPROC.instruct_adr, PROCNUM);
+#else
 		return f();
+#endif
 	}
 
 	return armcpu_exec<PROCNUM>();

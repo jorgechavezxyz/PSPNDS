@@ -43,21 +43,24 @@ make compare
 
 `make compare` runs the homebrew ROM on the desktop oracle for 30 frames and writes `build/oracle-out/frame_top.ppm` and `frame_bot.ppm`.
 
-PSP build output is `build/psp/EBOOT.PBP`. Copy it to `ms0:/PSP/GAME/PSPNDS/` and put ROMs in `ms0:/PSP/GAME/PSPNDS/ROMS/`. On first homebrew boot, PSPNDS writes `frame_top.ppm` and `frame_bot.ppm` after 30 frames.
+PSP build output is `build/psp/EBOOT.PBP`. Copy it to `ms0:/PSP/GAME/PSPNDS/` and put ROMs in `ms0:/PSP/GAME/PSPNDS/ROMS/`. With a `pspnds-debug` file next to the EBOOT, PSPNDS writes `frame_top.ppm` and `frame_bot.ppm` after 30 frames.
 
-Create `pspnds-interpreter` next to the EBOOT to keep the interpreter. The dynarec also stays off if less than 768 KB is free after load. Create `pspnds-serial` to keep ARM and SoftRasterizer on the main CPU. Create `pspnds-arm7-parallel` to force ARM7 overlap in PPSSPP.
+Create `pspnds-interpreter` next to the EBOOT to keep the interpreter. The dynarec also stays off if less than 768 KB is free after load. Create `pspnds-serial` to keep ARM and SoftRasterizer on the main CPU. Create `pspnds-arm7-parallel` to run ARM7 on the worker. It reaches the Media Engine only in a `make psp ARM7_ON_ME=1` build. Create `pspnds-debug` for logs, frame dumps and the state hash, and `pspnds-blocksize` holding 1 to 16 to change the dynarec block size.
 
 Oracle compares for commercial titles must load the same `.dsv` the PSP build wrote. A fresh boot without that save will not match.
 
 ## Accuracy rules that are currently load-bearing
 
 - Interpreter is the oracle. A JIT mismatch is a bug.
-- Dynarec blocks stay at size 1. A 16-instruction block diverged on Tetris DS boot.
+- Dynarec blocks default to size 1. At that size, groups of register-only instructions are compiled together (`pspnds-nogroup` turns this off). The rules for them are under "Groups of instructions" in `docs/compat.md`. Sizes 1 and 16 match the oracle state hash on all five test ROMs in PPSSPP (see `docs/compat.md`), but longer runs and hardware are still to be checked. Use `pspnds-blocksize` to test.
+- On top of groups, whole lines are compiled as units that jump to each other (`pspnds-nounit` turns this off). The rules, including when to set `nds_events_changed`, are under "Units" in `docs/compat.md`.
 - `CommonSettings.advanced_timing` stays true.
 - `CommonSettings.loadToMemory` stays false. ROMs stream through the 32 KB page cache.
 - `POLYLIST_SIZE` stays 4096. Restoring 16384 is not safe while SoftRasterizer and the dynarec BSS are both resident.
 - Cheap Thumb ALU stays on the interpreter path. Compiling those ops as size-1 native blocks dropped Tetris title from 15 FPS to 12 FPS.
 - Native memory blocks charge live MMU cycles before the instruction, then finish fetch cycles after prefetch.
+- `emit_access_cost()` must agree with `charge_arm()` and `charge_thumb()`. Any register emitted code uses must be in the clobber list of `arm_jit_invoke()`.
+- Idle-loop skipping must keep the state hash equal to the oracle. Check with and without `pspnds-noidle`.
 - When one CPU is behind the other, the dynarec keeps running that CPU until it catches up and updates `nds_timer` after every instruction.
 
 ## Current measured state
@@ -69,9 +72,9 @@ PPSSPP 64 MB profile, latest notes in `docs/compat.md`:
 - Super Mario 64 DS frame 30 screens and PCs match; frame 90 about 3 FPS with 3D on
 - Castlevania: Dawn of Sorrow 64 MB boots; earlier interpreter title measurement was about 5 FPS
 - Pokemon Diamond 64 MB boots; copyright at frame 600 matches the oracle
-- After a commercial load the dynarec leaves about 1.46 MB free; pager cache is 4 pages
-- Almost all frame time is in `NDS_exec`. SPU is negligible. SoftRasterizer is a real cost on Mario, but ARM emulation is still the larger share
-- Dynarec is only about as fast as the interpreter on Tetris title (15 vs 14 FPS)
+- After a commercial load 12.6 to 14.2 MB is free and the pager cache is about 4.2 MB (PPSSPP)
+- Almost all frame time is in `NDS_exec`. SoftRasterizer is a real cost on Mario, but ARM emulation is still the larger share
+- With 3D and 2D on the GPU, PPSSPP takes 16.6 ms a frame on the Tetris title, 18.5 ms on the Castlevania intro, 18.3 ms on the Pokemon intro and 29.0 ms on the Mario title. A full-speed frame is 16.7 ms. The FPS lines above are older
 
 Real PSP-2000+ hardware bench, 333 MHz, warmup 45 / measure 90, `done=1`:
 
@@ -93,17 +96,19 @@ Real PSP-2000+ hardware bench, 333 MHz, warmup 45 / measure 90, `done=1`:
 - Native ARM byte/halfword loads and stores for immediate, LSL#imm register-offset, and common writeback forms
 - GU present from DS BGR555 `nativeBuffer16`
 - Dual audio: dedicated `sceAudio-thread`
-- Media Engine / worker offload for SoftRasterizer; ARM7 overlap only when the Media Engine is running
+- Media Engine / worker offload for SoftRasterizer; ARM7 overlap only by opt-in
 - VFPU framebuffer clears, audio grain copy/mute, DMA/scanline copies, and 16-bit copy-or paths
 - `.dsv` saves next to the ROM
 
 ## What to do next
 
-1. Keep oracle matches while cutting ARM time. Size-1 dynarec overhead is the current ceiling.
+1. Run the 2026-12-28 build on hardware. The dynarec work, instruction groups, game sound, GPU 3D and GPU 2D have only been run in PPSSPP. Running DS instructions is the largest cost left in PPSSPP. See "Dynarec overhead" and "Kept 2D lines and faster sound" in `docs/compat.md`.
+   Game sound now plays, stretched below full speed. It still has to be judged by ear.
 2. Native ADC/SBC/RSC/BIC_S/TEQ/CMN and native CMP still need an accuracy proof; helpers already cover those interpreted forms.
 3. Re-measure Castlevania and Pokemon Diamond after the dynarec pass. Those FPS notes are older.
 4. Retest Media Engine ARM7 on hardware after the uncached-MMU coherency change. SoftRasterizer offload did not move Tetris or Mario on the first hardware pass.
-5. Draw DS 3D with the PSP GE. Castlevania is the hardware title where 3D currently costs FPS; Tetris and the Mario boot sample are CPU-bound.
-6. Only after accuracy holds, try larger dynarec blocks with a proven interleaving scheme.
+5. Finish 3D on the PSP GE (`src/frontend/psp/ge_render3d.cpp`, `3d=2`). It works on the Tetris, Mario and Castlevania scenes in PPSSPP. Still to do: run it on hardware, then fog, edge marking and the polygon ID rule for see-through polygons. See `docs/compat.md`.
+   2D on the GE (`src/frontend/psp/ge_render2d.cpp`, `2d=1`) works in PPSSPP too. Still to do: run it on hardware, and sprite windows and mosaic, which the CPU still draws.
+6. Units now cover loads and stores and most ARM instructions. The newest notes are the two last sections of `docs/compat.md`.
 
 Do not raise block size, turn off advanced timing, load whole ROMs into RAM, or skip ARM7/3D work unless a later accuracy check still matches the oracle.

@@ -1,12 +1,15 @@
 #include "blockdecoder.h"
+#include "jit_frontend.h"
 #include "jit_cycles.h"
 
 extern "C" int arm_jit_block_continue(u32 cycles);
+extern "C" void arm_jit_block_begin();
 
 #include "mips_code_emiter.h"
 #include "psp_emit.h"
 #include "armcpu.h"
 #include "MMU.h"
+#include "MMU_timing.h"
 #include "NDSSystem.h"
 #include "utils/bits.h"
 
@@ -23,6 +26,7 @@ inline void storeReg(psp_gpr_t psp_reg, s8 nds_reg) { if (nds_reg != -1) emit_sw
 #include "psp_sra.h"
 
 block currentBlock;  
+psp_gpr_t jit_rcpu = psp_k0;
 reg_allocation reg_alloc;
 
 const char * compiled_functions_hash = 
@@ -400,6 +404,8 @@ static u32 FASTCALL arm_logic_carry(u32 rm, u32 amount, u32 packed)
 	}
 }
 
+// Call this before the operation: it reads the shifter registers, and the
+// destination may be one of them.
 static void emit_logic_carry(opcode &op, bool inverted_imm)
 {
 	if (op.preOpType == PRE_OP_IMM) {
@@ -535,14 +541,17 @@ static void emit_map_dtcm_ptr(u32 mask)
 
 static void emit_invalidate_main(u32 mask, int words)
 {
+	// v0 = JIT_MEM[page] + slot. Both CPUs share the main RAM pages.
 	emit_li(psp_t0, mask, 2);
 	emit_and(psp_t0, psp_a0, psp_t0);
-	emit_srl(psp_t0, psp_t0, 1);
-	emit_sll(psp_t0, psp_t0, 2);
-	u32 jit_lo = emit_lua(psp_v0, (u32)JIT.MAIN_MEM);
+	emit_srl(psp_v0, psp_t0, 14);
+	emit_sll(psp_v0, psp_v0, 2);
+	u32 jit_lo = emit_lua(psp_at, (u32)&JIT.JIT_MEM[0][0x02000000 >> 14]);
+	emit_addu(psp_v0, psp_v0, psp_at);
+	emit_lw(psp_v0, psp_v0, jit_lo);
+	emit_andi(psp_t0, psp_t0, 0x3FFE);
+	emit_sll(psp_t0, psp_t0, 1);
 	emit_addu(psp_v0, psp_v0, psp_t0);
-	if (jit_lo)
-		emit_addiu(psp_v0, psp_v0, jit_lo);
 	emit_lw(psp_t0, psp_v0, 0);
 	u32 skip0 = emit_fwd_beq(psp_t0, psp_zero);
 	emit_sw(psp_zero, psp_v0, 0);
@@ -552,6 +561,21 @@ static void emit_invalidate_main(u32 mask, int words)
 		u32 skip1 = emit_fwd_beq(psp_t0, psp_zero);
 		emit_sw(psp_zero, psp_v0, 4);
 		emit_b_fwd_patch(skip1);
+	} else {
+		// Upper half of a word: the ARM instruction starts one slot earlier.
+		emit_andi(psp_t0, psp_v0, 4);
+		u32 skip1 = emit_fwd_beq(psp_t0, psp_zero);
+		emit_sw(psp_zero, psp_v0, (u16)-4);
+		emit_b_fwd_patch(skip1);
+	}
+	if (pspnds_jit_lookback) {
+		emit_li(psp_t0, mask, 2);
+		emit_and(psp_a1, psp_a0, psp_t0);
+		emit_li(psp_t0, 0x02000000, 2);
+		emit_or(psp_a1, psp_a1, psp_t0);
+		emit_move(psp_a0, psp_zero);
+		emit_jal(pspnds_jit_invalidate_back);
+		emit_nop();
 	}
 }
 
@@ -569,9 +593,392 @@ static void emit_rotate_loaded32()
 	emit_b_fwd_patch(aligned);
 }
 
+// The same accesses as the code emit_jit_read() and emit_jit_write() put inline, as one
+// routine per kind. Inline, they were most of the code cache.
+template<int PROCNUM, int SIZE>
+static FORCEINLINE u8 *plain_ram(u32 adr)
+{
+	if (PROCNUM == 0 && (adr & 0xFFFFC000) == MMU.DTCMRegion)
+		return MMU.ARM9_DTCM + (adr & (0x4000 - SIZE));
+	if (((adr >> 24) & 0x0F) == 2)
+		return MMU.MAIN_MEM + (adr & (SIZE == 4 ? _MMU_MAIN_MEM_MASK32 : SIZE == 2 ? _MMU_MAIN_MEM_MASK16 : _MMU_MAIN_MEM_MASK));
+	return 0;
+}
+
+template<int PROCNUM, int SIZE, bool ROTATE>
+static u32 FASTCALL shared_read(u32 adr)
+{
+	const u8 *p = plain_ram<PROCNUM, SIZE>(adr);
+	if (SIZE == 1)
+		return p ? *p : thumb_read8<PROCNUM>(adr);
+	if (SIZE == 2)
+		return p ? *(const u16 *)p : thumb_read16<PROCNUM>(adr);
+	if (!p)
+		return ROTATE ? thumb_read32_rot<PROCNUM>(adr) : thumb_read32_aligned<PROCNUM>(adr);
+	const u32 v = *(const u32 *)p;
+	return ROTATE && (adr & 3) ? ROR(v, (adr & 3) * 8) : v;
+}
+
+template<int PROCNUM, int SIZE>
+static void FASTCALL shared_write(u32 adr, u32 value)
+{
+	u8 *p = plain_ram<PROCNUM, SIZE>(adr);
+	if (!p) {
+		if (SIZE == 4)
+			thumb_write32<PROCNUM>(adr & 0xFFFFFFFC, value);
+		else if (SIZE == 2)
+			thumb_write16<PROCNUM>(adr & 0xFFFFFFFE, value);
+		else
+			thumb_write8<PROCNUM>(adr, value);
+		return;
+	}
+	if (SIZE == 4)
+		*(u32 *)p = value;
+	else if (SIZE == 2)
+		*(u16 *)p = value;
+	else
+		*p = value;
+	if (PROCNUM == 1 || (adr & 0xFFFFC000) != MMU.DTCMRegion)
+		pspnds_jit_invalidate_main(adr, SIZE == 4 ? _MMU_MAIN_MEM_MASK32 : SIZE == 2 ? _MMU_MAIN_MEM_MASK16 : _MMU_MAIN_MEM_MASK, SIZE == 4 ? 2 : 1);
+}
+
+// The access and its cost, charged first as arm_jit_charge_fn() would. A load returns
+// its value in v0 and the cost in v1, a store returns the cost.
+template<int PROCNUM, int SIZE, bool ROTATE, bool CHARGE_ROT>
+static u64 FASTCALL charged_read(u32 adr)
+{
+	const u32 cost = MMU_aluMemAccessCycles<PROCNUM, SIZE * 8, MMU_AD_READ>(3, CHARGE_ROT ? (adr & 3) << 3 : adr);
+	return ((u64)cost << 32) | shared_read<PROCNUM, SIZE, ROTATE>(adr);
+}
+
+template<int PROCNUM, int SIZE>
+static u32 FASTCALL charged_write(u32 adr, u32 value)
+{
+	const u32 cost = MMU_aluMemAccessCycles<PROCNUM, SIZE * 8, MMU_AD_WRITE>(2, adr);
+	shared_write<PROCNUM, SIZE>(adr, value);
+	return cost;
+}
+
+// The same for units. Accesses to plain memory cannot be noticed by the scheduler. All
+// others get the instruction's address and the clock put in place first, and end the run.
+extern u64 nds_timer;
+
+template<int PROCNUM>
+static FORCEINLINE void link_sync(u32 pc, u32 clock)
+{
+	(PROCNUM ? NDS_ARM7 : NDS_ARM9).instruct_adr = pc;
+	*(u32 *)&nds_timer = clock;
+}
+
+static FORCEINLINE u32 link_stop(u32 adr)
+{
+	const u32 region = (adr >> 24) & 0x0F;
+	return region == 4 || region >= 8 ? JIT_LINK_STOP : 0;
+}
+
+template<int PROCNUM, int SIZE, bool ROTATE, bool CHARGE_ROT>
+static u64 FASTCALL linked_read(u32 adr, u32, u32 pc, u32 clock)
+{
+	u32 cost = MMU_aluMemAccessCycles<PROCNUM, SIZE * 8, MMU_AD_READ>(3, CHARGE_ROT ? (adr & 3) << 3 : adr);
+	if (PROCNUM == 0 && SIZE == 4 && adr < 0x02000000 && (adr & 0xFFFFC000) != MMU.DTCMRegion) {
+		const u32 v = *(const u32 *)(MMU.ARM9_ITCM + (adr & 0x7FFC));
+		return ((u64)cost << 32) | (ROTATE && (adr & 3) ? ROR(v, (adr & 3) * 8) : v);
+	}
+	if (!plain_ram<PROCNUM, SIZE>(adr)) {
+		link_sync<PROCNUM>(pc, clock);
+		cost += link_stop(adr);
+	}
+	return ((u64)cost << 32) | shared_read<PROCNUM, SIZE, ROTATE>(adr);
+}
+
+// Whether a write hits compiled code, which may be the unit that is running.
+template<int PROCNUM, int SIZE>
+static FORCEINLINE bool link_hits_code(u32 adr)
+{
+	const uintptr_t *page = JIT.JIT_MEM[PROCNUM][(adr & 0x0FFFC000) >> 14];
+	if (!page)
+		return false;
+	if (SIZE == 4) {
+		const uintptr_t *slot = &page[(adr & 0x3FFC) >> 1];
+		return slot[0] | slot[1];
+	}
+	const uintptr_t *slot = &page[(adr & 0x3FFE) >> 1];
+	return slot[0] | ((adr & 2) ? slot[-1] : 0);
+}
+
+template<int PROCNUM, int SIZE>
+static u32 FASTCALL linked_write(u32 adr, u32 value, u32 pc, u32 clock)
+{
+	u32 cost = MMU_aluMemAccessCycles<PROCNUM, SIZE * 8, MMU_AD_WRITE>(2, adr);
+	if (PROCNUM == 1 || (adr & 0xFFFFC000) != MMU.DTCMRegion) {
+		if (link_hits_code<PROCNUM, SIZE>(adr))
+			cost |= JIT_LINK_STOP;
+		if (((adr >> 24) & 0x0F) != 2) {
+			link_sync<PROCNUM>(pc, clock);
+			cost |= link_stop(adr);
+		}
+	}
+	shared_write<PROCNUM, SIZE>(adr, value);
+	return cost;
+}
+
+u32 jit_link_pc = 0;
+
+// Instructions a unit runs through a call, without ending. See direct_kind() in arm_jit.cpp.
+// They return the execute cycles; the ones that jump also do the fetch and return the
+// target above them.
+template<int PROCNUM> static FORCEINLINE armcpu_t &dcpu() { return PROCNUM ? NDS_ARM7 : NDS_ARM9; }
+
+// Registers and flags only.
+template<int PROCNUM> u32 direct_alu(u32 i, u32 pc)
+{
+	armcpu_t &cpu = dcpu<PROCNUM>();
+	cpu.R[15] = pc + 8;
+	return arm_instructions_set[PROCNUM][INSTRUCTION_INDEX(i)](i);
+}
+template u32 direct_alu<0>(u32, u32); template u32 direct_alu<1>(u32, u32);
+
+// LDRSH and LDRSB.
+template<int PROCNUM> u32 direct_signed(u32 i, u32 pc, u32 clock)
+{
+	armcpu_t &cpu = dcpu<PROCNUM>();
+	const u32 rn = (i >> 16) & 15, rd = (i >> 12) & 15;
+	const u32 off = (i & (1u << 22)) ? (((i >> 4) & 0xF0) | (i & 0xF)) : cpu.R[i & 15];
+	const u32 base = cpu.R[rn], moved = (i & (1u << 23)) ? base + off : base - off;
+	const bool pre = i & (1u << 24);
+	const u32 adr = pre ? moved : base;
+	u64 r; u32 v;
+	if (i & 0x20) { r = linked_read<PROCNUM, 2, false, false>(adr, 0, pc, clock); v = (s32)(s16)(u32)r; }
+	else { r = linked_read<PROCNUM, 1, false, false>(adr, 0, pc, clock); v = (s32)(s8)(u32)r; }
+	if (!pre || (i & (1u << 21))) cpu.R[rn] = moved;
+	cpu.R[rd] = v;
+	return r >> 32;
+}
+template u32 direct_signed<0>(u32, u32, u32); template u32 direct_signed<1>(u32, u32, u32);
+
+template<int PROCNUM, bool LOAD> static FORCEINLINE u32 block_word(u32 adr, u32 &reg, u32 &stop, u32 pc, u32 clock)
+{
+	u8 *p = plain_ram<PROCNUM, 4>(adr);
+	if (!p && PROCNUM == 1 && (adr >> 23) == (0x03800000 >> 23)) p = MMU.ARM7_ERAM + (adr & 0xFFFC);
+	const bool dtcm = PROCNUM == 0 && (adr & 0xFFFFC000) == MMU.DTCMRegion;
+	if (LOAD) {
+		if (p) reg = *(const u32 *)p;
+		else { link_sync<PROCNUM>(pc, clock); stop |= link_stop(adr); reg = _MMU_read32<PROCNUM>(adr & ~3u); }
+	} else {
+		if (!dtcm && link_hits_code<PROCNUM, 4>(adr)) { stop = JIT_LINK_STOP; p = 0; }
+		if (p) *(u32 *)p = reg;
+		else { link_sync<PROCNUM>(pc, clock); stop |= link_stop(adr); _MMU_write32<PROCNUM>(adr & ~3u, reg); }
+	}
+	if (dtcm) { *(u32 *)(void *)&MMU_timing_storage.arm9dataFetch = adr & ~3u; return 1; }
+	return MMU_memAccessCycles<PROCNUM, 32, LOAD ? MMU_AD_READ : MMU_AD_WRITE>(adr);
+}
+
+// LDMIA, LDMDB, STMIA and STMDB without the S bit, in the order of hot_arm_ldmia() and so on.
+// The execute cycles. target: the PC a load brought in, not yet masked.
+template<int PROCNUM> static FORCEINLINE u32 block_transfer(u32 i, u32 pc, u32 clock, u32 &target)
+{
+	armcpu_t &cpu = dcpu<PROCNUM>();
+	const u32 rn = (i >> 16) & 15;
+	const bool up = i & (1u << 23), load = i & (1u << 20), wb = i & (1u << 21);
+	u32 at = cpu.R[rn], c = 0, stop = 0;
+	const u32 bytes = __builtin_popcount(i & 0xFFFF) * 4;
+	const u32 low = up ? at : at - bytes;
+	if (PROCNUM == 0 && (low & 0xFFFFC000) == MMU.DTCMRegion && ((low + bytes - 1) & 0xFFFFC000) == MMU.DTCMRegion) {
+		// The usual stack: one cycle a word, and nothing else can notice.
+		u32 *p = (u32 *)(MMU.ARM9_DTCM + (low & 0x3FFC));
+		for (u32 left = i & 0xFFFF; left; left &= left - 1, p++) {
+			const int b = __builtin_ctz(left);
+			u32 &r = (b == 15) ? target : cpu.R[b];
+			if (load) r = *p; else *p = r;
+		}
+		*(u32 *)(void *)&MMU_timing_storage.arm9dataFetch = (up ? low + bytes - 4 : low) & ~3u;
+		c = bytes / 4;
+		at = up ? at + bytes : low;
+	} else if (up) {
+		for (u32 left = i & 0xFFFF; left; left &= left - 1, at += 4) {
+			const int b = __builtin_ctz(left);
+			u32 &r = (b == 15) ? target : cpu.R[b];
+			c += load ? block_word<PROCNUM, true>(at, r, stop, pc, clock) : block_word<PROCNUM, false>(at, r, stop, pc, clock);
+		}
+	} else {
+		for (u32 left = i & 0xFFFF; left; ) {
+			const int b = 31 - __builtin_clz(left);
+			left &= ~(1u << b);
+			at -= 4;
+			u32 &r = (b == 15) ? target : cpu.R[b];
+			c += load ? block_word<PROCNUM, true>(at, r, stop, pc, clock) : block_word<PROCNUM, false>(at, r, stop, pc, clock);
+		}
+	}
+	if (wb && !(load && (i & (1u << rn)) && !(i & (~((2u << rn) - 1)) & 0xFFFF)))
+		cpu.R[rn] = at;
+	return MMU_aluMemCycles<PROCNUM>(load ? ((i & 0x8000) && wb && up ? 4 : 2) : 1, c) + stop;
+}
+template<int PROCNUM> u32 direct_block(u32 i, u32 pc, u32 clock)
+{
+	u32 target = pc + 8;
+	return block_transfer<PROCNUM>(i, pc, clock, target);
+}
+template u32 direct_block<0>(u32, u32, u32); template u32 direct_block<1>(u32, u32, u32);
+
+// BX and BLX with a register.
+template<int PROCNUM> u64 direct_bx(u32 i, u32 pc)
+{
+	armcpu_t &cpu = dcpu<PROCNUM>();
+	const u32 to = cpu.R[i & 15];
+	if (i & 0x20) cpu.R[14] = pc + 4;
+	// The old helper fetched in the width of the instruction set it came from.
+	*(u32 *)(PROCNUM ? (void *)&MMU_timing_storage.arm7codeFetch : (void *)&MMU_timing_storage.arm9codeFetch) = pc;
+	const u32 target = to & (0xFFFFFFFC | ((to & 1) << 1));
+	const u32 fetch = MMU_codeFetchCycles<PROCNUM, 32>(target);
+	cpu.CPSR.bits.T = to & 1;
+	return ((u64)target << 32) | std::max<u32>(3, fetch);
+}
+template u64 direct_bx<0>(u32, u32); template u64 direct_bx<1>(u32, u32);
+template<int PROCNUM> u64 direct_block_pc(u32 i, u32 pc, u32 clock)
+{
+	armcpu_t &cpu = dcpu<PROCNUM>();
+	u32 to = 0;
+	u32 execute = block_transfer<PROCNUM>(i, pc, clock, to);
+	*(u32 *)(PROCNUM ? (void *)&MMU_timing_storage.arm7codeFetch : (void *)&MMU_timing_storage.arm9codeFetch) = pc;
+	u32 target;
+	if (PROCNUM == 0) { cpu.CPSR.bits.T = to & 1; target = to & ~1u; } else target = to & ~3u;
+	const u32 fetch = MMU_codeFetchCycles<PROCNUM, 32>(target & ~3u);
+	if (!cpu.CPSR.bits.T) target &= ~3u;
+	const u32 stop = execute & ~0xFFFFu;
+	return ((u64)target << 32) | (std::max(execute & 0xFFFF, fetch) + stop);
+}
+template u64 direct_block_pc<0>(u32, u32, u32); template u64 direct_block_pc<1>(u32, u32, u32);
+
+template<typename Fn>
+static void emit_linked_call(Fn fn)
+{
+	emit_li(psp_a2, jit_link_pc, 2);
+	emit_jal(fn);
+	emit_addu(psp_a3, psp_s2, psp_s0);
+}
+
+// The common cases of the two above in assembly, see arm_jit_run.S. They take the
+// rest back here.
+extern "C" {
+void arm_mem_read9_8(); void arm_mem_read9_16(); void arm_mem_read9_32rot(); void arm_mem_read9_32();
+void arm_mem_read7_8(); void arm_mem_read7_16(); void arm_mem_read7_32rot(); void arm_mem_read7_32();
+void arm_mem_write9_8(); void arm_mem_write9_16(); void arm_mem_write9_32();
+void arm_mem_write7_8(); void arm_mem_write7_16(); void arm_mem_write7_32();
+extern const void *const arm_mem_slow[14];
+const void *const arm_mem_slow[14] = {
+	(const void *)linked_read<0, 1, false, false>, (const void *)linked_read<0, 2, false, false>,
+	(const void *)linked_read<0, 4, true, false>, (const void *)linked_read<0, 4, false, false>,
+	(const void *)linked_read<1, 1, false, false>, (const void *)linked_read<1, 2, false, false>,
+	(const void *)linked_read<1, 4, true, false>, (const void *)linked_read<1, 4, false, false>,
+	(const void *)linked_write<0, 1>, (const void *)linked_write<0, 2>, (const void *)linked_write<0, 4>,
+	(const void *)linked_write<1, 1>, (const void *)linked_write<1, 2>, (const void *)linked_write<1, 4>,
+};
+}
+// arm_jit_run.S has these as numbers.
+static_assert(offsetof(MMU_struct, DTCMRegion) == 5394716 && offsetof(MMU_struct, ARM9_DTCM) == 32768
+	&& offsetof(MMU_struct, MAIN_MEM) == 49152 && offsetof(MMU_struct, ARM7_ERAM) == 5165148
+	&& offsetof(MMU_struct, SWIRAM) == 5361936 && offsetof(MMU_struct, WRAMCNT) == 5394934
+	&& offsetof(MMU_struct_timing, arm9dataCache) == 1284 && offsetof(MMU_struct_timing, arm9dataFetch) == 1932
+	&& offsetof(MMU_struct_timing, arm7dataFetch) == 1940, "arm_jit_run.S");
+
+bool pspnds_jit_fastmem = false;
+
+// The assembly has the accurate timing built in. A write routine does not look further
+// back than its own instruction for code, so it needs one-instruction blocks.
+static bool fast_access(bool write)
+{
+#ifdef PSPNDS_ARM7_ON_ME
+	return false;
+#endif
+	return pspnds_jit_fastmem && CommonSettings.advanced_timing && !(write && pspnds_jit_lookback);
+}
+
+template<int PROCNUM, int SIZE, bool ROTATE, bool CHARGE_ROT>
+static void emit_read_call()
+{
+	static void (*const fast[2][4])() = {
+		{ arm_mem_read9_8, arm_mem_read9_16, arm_mem_read9_32rot, arm_mem_read9_32 },
+		{ arm_mem_read7_8, arm_mem_read7_16, arm_mem_read7_32rot, arm_mem_read7_32 },
+	};
+	if (!CHARGE_ROT && fast_access(false))
+		emit_linked_call(fast[PROCNUM][SIZE == 1 ? 0 : SIZE == 2 ? 1 : ROTATE ? 2 : 3]);
+	else
+		emit_linked_call(linked_read<PROCNUM, SIZE, ROTATE, CHARGE_ROT>);
+}
+
+template<int PROCNUM, int SIZE>
+static void emit_write_call()
+{
+	static void (*const fast[2][3])() = {
+		{ arm_mem_write9_8, arm_mem_write9_16, arm_mem_write9_32 },
+		{ arm_mem_write7_8, arm_mem_write7_16, arm_mem_write7_32 },
+	};
+	if (fast_access(true))
+		emit_linked_call(fast[PROCNUM][SIZE >> 1]);
+	else
+		emit_linked_call(linked_write<PROCNUM, SIZE>);
+}
+
+// Loads the word at a0 into v0, with the cost in v1.
+void emit_linked_read32(u32 proc)
+{
+	if (proc)
+		emit_read_call<1, 4, false, false>();
+	else
+		emit_read_call<0, 4, false, false>();
+}
+
 template<int PROCNUM, typename SlowFn>
 static void emit_jit_read(int size, bool rotate, SlowFn slow_fn)
 {
+	if (currentBlock.charge != block::CHARGE_NONE && pspnds_jit_units) {
+		const bool rot = currentBlock.charge == block::CHARGE_ROTATED;
+		if (size == 1)
+			emit_read_call<PROCNUM, 1, false, false>();
+		else if (size == 2)
+			emit_read_call<PROCNUM, 2, false, false>();
+		else if (rotate && rot)
+			emit_read_call<PROCNUM, 4, true, true>();
+		else if (rotate)
+			emit_read_call<PROCNUM, 4, true, false>();
+		else if (rot)
+			emit_read_call<PROCNUM, 4, false, true>();
+		else
+			emit_read_call<PROCNUM, 4, false, false>();
+		return;
+	}
+	if (currentBlock.charge != block::CHARGE_NONE) {
+		const bool rot = currentBlock.charge == block::CHARGE_ROTATED;
+		if (size == 1)
+			emit_jal((charged_read<PROCNUM, 1, false, false>));
+		else if (size == 2)
+			emit_jal((charged_read<PROCNUM, 2, false, false>));
+		else if (rotate && rot)
+			emit_jal((charged_read<PROCNUM, 4, true, true>));
+		else if (rotate)
+			emit_jal((charged_read<PROCNUM, 4, true, false>));
+		else if (rot)
+			emit_jal((charged_read<PROCNUM, 4, false, true>));
+		else
+			emit_jal((charged_read<PROCNUM, 4, false, false>));
+		emit_nop();
+		emit_li(psp_k0, (u32)&ARMPROC, 2);
+		emit_sw(psp_v1, psp_sp, 32);
+		return;
+	}
+	if (pspnds_jit_groups) {
+		if (size == 1)
+			emit_jal((shared_read<PROCNUM, 1, false>));
+		else if (size == 2)
+			emit_jal((shared_read<PROCNUM, 2, false>));
+		else if (rotate)
+			emit_jal((shared_read<PROCNUM, 4, true>));
+		else
+			emit_jal((shared_read<PROCNUM, 4, false>));
+		emit_nop();
+		emit_li(psp_k0, (u32)&ARMPROC, 2);
+		return;
+	}
 	u32 slow[6];
 	u32 done[4];
 	u32 dtcm[2];
@@ -618,6 +1025,38 @@ static void emit_jit_read(int size, bool rotate, SlowFn slow_fn)
 template<int PROCNUM, typename SlowFn>
 static void emit_jit_write(int size, SlowFn slow_fn)
 {
+	if (currentBlock.charge != block::CHARGE_NONE && pspnds_jit_units) {
+		if (size == 1)
+			emit_write_call<PROCNUM, 1>();
+		else if (size == 2)
+			emit_write_call<PROCNUM, 2>();
+		else
+			emit_write_call<PROCNUM, 4>();
+		return;
+	}
+	if (currentBlock.charge != block::CHARGE_NONE) {
+		if (size == 1)
+			emit_jal((charged_write<PROCNUM, 1>));
+		else if (size == 2)
+			emit_jal((charged_write<PROCNUM, 2>));
+		else
+			emit_jal((charged_write<PROCNUM, 4>));
+		emit_nop();
+		emit_li(psp_k0, (u32)&ARMPROC, 2);
+		emit_sw(psp_v0, psp_sp, 32);
+		return;
+	}
+	if (pspnds_jit_groups) {
+		if (size == 1)
+			emit_jal((shared_write<PROCNUM, 1>));
+		else if (size == 2)
+			emit_jal((shared_write<PROCNUM, 2>));
+		else
+			emit_jal((shared_write<PROCNUM, 4>));
+		emit_nop();
+		emit_li(psp_k0, (u32)&ARMPROC, 2);
+		return;
+	}
 	u32 slow[6];
 	u32 done[4];
 	u32 dtcm[2];
@@ -824,6 +1263,9 @@ void emitARMOP(opcode& op){
 
         case OP_ORR_S:
         case OP_ORR:
+            if (op._op == OP_ORR_S)
+                emit_logic_carry(op, false);
+
             if (op.preOpType == PRE_OP_IMM)
                 arm_or<true, false>(op);
             else 
@@ -833,11 +1275,13 @@ void emitARMOP(opcode& op){
                 uint32_t optmizeDelaySlot = emit_SlideDelay();
                 emit_jal(set_op_logic_flags);
                 emit_Write32(optmizeDelaySlot);
-                emit_logic_carry(op, false);
             }
         break;
         case OP_EOR_S:
         case OP_EOR:
+            if (op._op == OP_EOR_S)
+                emit_logic_carry(op, false);
+
             if (op.preOpType == PRE_OP_IMM)
                 arm_xor<true, false>(op);
             else 
@@ -847,7 +1291,6 @@ void emitARMOP(opcode& op){
                 uint32_t optmizeDelaySlot = emit_SlideDelay();
                 emit_jal(set_op_logic_flags);
                 emit_Write32(optmizeDelaySlot);
-                emit_logic_carry(op, false);
             }
         break;
 
@@ -1072,6 +1515,8 @@ void emitARMOP(opcode& op){
         case OP_AND_S:
         case OP_TST:
         {
+            emit_logic_carry(op, false);
+
             if (op.preOpType == PRE_OP_IMM){
                 arm_and<true, false>(op);
                 emit_li(psp_a1, op.imm);
@@ -1081,7 +1526,6 @@ void emitARMOP(opcode& op){
             uint32_t optmizeDelaySlot = emit_SlideDelay();
             emit_jal(set_and_flags);
             emit_Write32(optmizeDelaySlot);
-            emit_logic_carry(op, false);
 
             break;
         }
@@ -1112,6 +1556,9 @@ void emitARMOP(opcode& op){
                 break;
             }
 
+            if (op._op == OP_MOV_S || op._op == OP_MVN_S)
+                emit_logic_carry(op, op._op == OP_MVN_S);
+
             if (op.preOpType == PRE_OP_IMM){
                 emit_li(psp_a1, op.imm);
             }else{
@@ -1132,7 +1579,6 @@ void emitARMOP(opcode& op){
             if (op._op == OP_MOV_S || op._op == OP_MVN_S){
                 emit_jal(set_op_logic_flags);
                 emit_move(psp_v0, psp_a1);
-                emit_logic_carry(op, op._op == OP_MVN_S);
             }
         break;
     }
@@ -1163,12 +1609,13 @@ void emitThumbOP(opcode& op){
             psp_gpr_t dst = reg_alloc.getReg(op.rd, psp_v0, false);
             psp_gpr_t rs1 = reg_alloc.getReg(op.rs1, psp_a0);
 
-            if (dst == psp_v0) storeReg(psp_zero, op.rd); else emit_move(dst, psp_zero);
+            // LSR #32: C is the sign bit, the result is zero, so Z is set and N clear.
+            // Read the source before clearing the destination, which may be the same.
+            emit_srl(psp_t0, rs1, 31);
+            emit_ori(psp_t0, psp_t0, 2);
+            emit_ins(psp_gp, psp_t0, _flag_N8, _flag_C8);
 
-            emit_sra(psp_v0, rs1, 31);
-            emit_sll(psp_v0, psp_v0, 2);
-            emit_ori(psp_gp, psp_gp, 2);
-            emit_ins(psp_gp, psp_v0, _flag_C8, 3);
+            if (dst == psp_v0) storeReg(psp_zero, op.rd); else emit_move(dst, psp_zero);
         }
         break;
 
@@ -1193,8 +1640,13 @@ void emitThumbOP(opcode& op){
                 emit_sra(psp_v0, psp_a0, op.imm);
             }
             emit_andi(psp_t0, psp_t0, 1);
-            emit_ins(psp_gp, psp_t0, _flag_C8, 1);
-            storeReg(psp_v0, op.rd);
+            emit_ins(psp_gp, psp_t0, _flag_C8, _flag_C8);
+            {
+                psp_gpr_t dst = reg_alloc.getReg(op.rd, psp_v0, false);
+                if (dst != psp_v0)
+                    emit_move(dst, psp_v0);
+                storeReg(psp_v0, op.rd);
+            }
             emit_jal(set_op_logic_flags);
             emit_nop();
         }
@@ -1219,7 +1671,12 @@ void emitThumbOP(opcode& op){
             psp_gpr_t rs2 = reg_alloc.getReg(op.rs2, psp_a1);
             emit_not(psp_a1, rs2);
             emit_and(psp_v0, rs1, psp_a1);
-            storeReg(psp_v0, op.rd);
+            {
+                psp_gpr_t dst = reg_alloc.getReg(op.rd, psp_v0, false);
+                if (dst != psp_v0)
+                    emit_move(dst, psp_v0);
+                storeReg(psp_v0, op.rd);
+            }
             emit_jal(set_op_logic_flags);
             emit_nop();
         }
@@ -1298,7 +1755,7 @@ void emitThumbOP(opcode& op){
         case OP_EOR:
         {
             psp_gpr_t rs1 = reg_alloc.getReg(op.rs1, psp_a0);
-            psp_gpr_t dst = (op.rs1 == op.rd) ? rs1 : reg_alloc.getReg(op.rd, psp_v0, false); 
+            psp_gpr_t dst = reg_alloc.getReg(op.rd, psp_v0, false);
             psp_gpr_t rs2 = reg_alloc.getReg(op.rs2, psp_a1);
 
             emit_xor(dst, rs1, rs2);
@@ -1311,7 +1768,7 @@ void emitThumbOP(opcode& op){
         case OP_ORR:
         {
             psp_gpr_t rs1 = reg_alloc.getReg(op.rs1, psp_a0);
-            psp_gpr_t dst = (op.rs1 == op.rd) ? rs1 : reg_alloc.getReg(op.rd, psp_v0, false); 
+            psp_gpr_t dst = reg_alloc.getReg(op.rd, psp_v0, false);
             psp_gpr_t rs2 = reg_alloc.getReg(op.rs2, psp_a1);
 
             emit_or(dst, rs1, rs2);
@@ -1335,12 +1792,8 @@ void emitThumbOP(opcode& op){
         {
             //uint32_t optmizeDelaySlot = emit_SlideDelay();
 
-            //reg_alloc.dealloc_all();
-            reg_alloc.dealloc(0);
-            reg_alloc.dealloc(1);
-            reg_alloc.dealloc(2);
-            reg_alloc.dealloc(3);
-            reg_alloc.dealloc(15);
+            // Freeing only some registers leaves reg_idx pointing at ones still in use.
+            reg_alloc.dealloc_all();
 
             emit_jal(cpu->swi_tab[op.rs1]);
             emit_nop();
@@ -1401,6 +1854,7 @@ void emitThumbOP(opcode& op){
                 psp_gpr_t rs1 = reg_alloc.getReg(op.rs1, psp_v0);
 
                 if (dst != psp_v0) emit_move(dst, rs1);
+                else if (rs1 != psp_v0) emit_move(psp_v0, rs1); // the flags read v0
 
                 if (op.rd == 15) {
                     emit_sw(rs1, psp_k0, _reg(15));
@@ -1500,8 +1954,10 @@ void emitThumbOP(opcode& op){
                 emit_jal(thumb_ldmia<PROCNUM>);
                 emit_nop();
             } else {
-                emit_jal(thumb_branch<PROCNUM>);
+                // Two instructions, so it cannot sit in the delay slot.
                 emit_li(psp_a1, op.op_pc);
+                emit_jal(thumb_branch<PROCNUM>);
+                emit_nop();
             }
         }
         break;
@@ -1607,6 +2063,8 @@ std::function<bool(bool)> arm_compiledOP[] = {
 
 template<int PROCNUM>
 bool block::emitThumbBlock(){
+    // A block that ended on an interpreted op leaves this set for the next one.
+    flag_loaded = false;
 
     use_flags = true;
 
@@ -1682,6 +2140,8 @@ bool block::emitThumbBlock(){
 
 template<int PROCNUM>
 bool block::emitArmBlock(){
+    // A block that ended on an interpreted op leaves this set for the next one.
+    flag_loaded = false;
 
     uint32_t conditional_label = 0;
     uint32_t jump_sz = 0;
@@ -1774,8 +2234,12 @@ void block::emitBudgetedBlock(bool thumb_block)
 	uint32_t jump_sz = 0;
 	use_flags = thumb_block ? true : uses_flags;
 	flag_loaded = false;
-	u32 stop_sites[16];
+	u32 stop_sites[2 * JIT_MAX_BLOCK_OPS];
 	u32 stop_count = 0;
+
+	emit_jal(arm_jit_block_begin);
+	emit_nop();
+	emit_li(psp_k0, ((u32)&_ARMPROC), 2);
 
 	for (u32 i = 0; i < opcodes.size(); i++) {
 		opcode op = opcodes[i];
@@ -1809,12 +2273,19 @@ void block::emitBudgetedBlock(bool thumb_block)
 
 		if (op._op != OP_ITP)
 			load_flags();
-		if (thumb_block)
+		if (thumb_block) {
 			emitThumbOP<PROCNUM>(op);
-		else
+		} else {
+			// conditional() expands to several statements, so the braces matter.
 			conditional(emitARMOP<PROCNUM>(op))
-		if (op._op != OP_ITP)
+		}
+		if (op._op != OP_ITP) {
 			store_flags();
+		} else {
+			// The handler returned its real cost. Use it instead of the estimate.
+			emit_li(psp_at, (u32)&arm_jit_saved_execute[PROCNUM], 2);
+			emit_sw(psp_v0, psp_at, 0);
+		}
 
 		emit_lw(psp_at, psp_k0, _next_instr);
 		emit_sw(psp_at, psp_k0, _instr_adr);
@@ -1837,6 +2308,41 @@ void block::emitBudgetedBlock(bool thumb_block)
 		emit_b_fwd_patch(stop_sites[i]);
 }
 
+void block::emitGroupBegin()
+{
+	flag_loaded = false;
+	reg_alloc.reset();
+}
+
+template<int PROCNUM>
+void block::emitGroupOp(bool thumb_op)
+{
+	opcode op = opcodes.front();
+	uint32_t conditional_label = 0;
+	uint32_t jump_sz = 0;
+	use_flags = true;
+	if (thumb_op) {
+		if (!(op.extra_flags & EXTFL_NOFLAGS))
+			load_flags();
+		emitThumbOP<PROCNUM>(op);
+	} else {
+		if (op.condition != -1 || op._op >= OP_CMP)
+			load_flags();
+		// conditional() expands to several statements, so the braces matter.
+		conditional(emitARMOP<PROCNUM>(op))
+	}
+}
+
+bool block::emitGroupEnd()
+{
+	const bool loaded = flag_loaded;
+	use_flags = true;
+	store_flags();
+	return loaded;
+}
+
+template void block::emitGroupOp<0>(bool);
+template void block::emitGroupOp<1>(bool);
 template bool block::emitArmBlock<0>();
 template bool block::emitArmBlock<1>();
 template void block::emitBudgetedBlock<0>(bool);

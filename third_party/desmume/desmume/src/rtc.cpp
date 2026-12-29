@@ -94,8 +94,13 @@ static inline u8 toBCD(u8 x)
 
 bool moviemode=false;
 
+// PSPNDS: run the clock from emulated time, so two runs can be compared exactly.
+bool pspnds_fixed_rtc = false;
+
 DateTime rtcGetTime(void)
 {
+	if (pspnds_fixed_rtc)
+		return DateTime(2009, 1, 1, 12, 0, 0).AddSeconds((double)(nds_timer / 67027964));
 	if(movieMode == MOVIEMODE_INACTIVE) {
 		return DateTime::get_Now().AddHours(rtcHourOverride);
 	}

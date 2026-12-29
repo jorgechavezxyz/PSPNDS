@@ -27,7 +27,8 @@ struct UiConfig {
 	int adaptive;
 	int hud;
 	int mute;
-	int enable3d;
+	int renderer3d; // PSPNDS_3D_*
+	int renderer2d; // 1: composite on the PSP GPU
 };
 
 struct UiPlayState {

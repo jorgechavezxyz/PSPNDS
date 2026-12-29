@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
-static int s_enabled = 0;
+int op_hist_on = 0;
 static uint32_t s_arm[2][4096];
 static uint32_t s_thumb[2][1024];
 static uint32_t s_armTotal[2];
@@ -11,8 +11,8 @@ static uint32_t s_thumbTotal[2];
 
 void op_hist_set_enabled(int enabled)
 {
-	s_enabled = enabled ? 1 : 0;
-	if (s_enabled) {
+	op_hist_on = enabled ? 1 : 0;
+	if (op_hist_on) {
 		memset(s_arm, 0, sizeof(s_arm));
 		memset(s_thumb, 0, sizeof(s_thumb));
 		memset(s_armTotal, 0, sizeof(s_armTotal));
@@ -22,22 +22,18 @@ void op_hist_set_enabled(int enabled)
 
 int op_hist_enabled(void)
 {
-	return s_enabled;
+	return op_hist_on;
 }
 
-void op_hist_arm(int proc, uint32_t opcode)
+void op_hist_arm_record(int proc, uint32_t opcode)
 {
-	if (!s_enabled)
-		return;
 	const uint32_t idx = ((((opcode) >> 16) & 0xFF0) | (((opcode) >> 4) & 0xF));
 	s_arm[proc & 1][idx]++;
 	s_armTotal[proc & 1]++;
 }
 
-void op_hist_thumb(int proc, uint32_t opcode)
+void op_hist_thumb_record(int proc, uint32_t opcode)
 {
-	if (!s_enabled)
-		return;
 	s_thumb[proc & 1][opcode >> 6]++;
 	s_thumbTotal[proc & 1]++;
 }
@@ -64,7 +60,7 @@ static void dump_top(FILE *f, const char *label, const uint32_t *counts, int n, 
 
 void op_hist_dump(const char *path)
 {
-	if (!s_enabled || !path)
+	if (!op_hist_on || !path)
 		return;
 	FILE *f = fopen(path, "w");
 	if (!f)

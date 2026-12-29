@@ -39,7 +39,11 @@ struct reg_allocation
 
             if (isNdsReg(op.rs1) && nds_psp[op.rs1] == -1) alloc_reg(op.rs1);
             if (isNdsReg(op.rs2) && nds_psp[op.rs2] == -1) alloc_reg(op.rs2);
-            if (isNdsReg(op.rd) && nds_psp[op.rd] == -1) alloc_reg(op.rd, (op.condition == -2));
+            if (isNdsReg(op.rd) && nds_psp[op.rd] == -1) {
+                // Stores keep their address register in rd, so it has to be loaded.
+                const bool store = op._op == OP_STR || op._op == OP_STRH || op._op == OP_STRB;
+                alloc_reg(op.rd, store || op.condition == -2);
+            }
         }
 
         void free_reg(uint32_t reg) {

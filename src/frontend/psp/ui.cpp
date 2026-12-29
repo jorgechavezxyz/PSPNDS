@@ -22,6 +22,9 @@ static uint16_t s_ambient[BUF_WIDTH * SCR_HEIGHT] __attribute__((aligned(16)));
 static int s_ambientKey = -1;
 static int s_ambientLight = -1;
 
+static const char *const k2dNames[] = { "Software", "PSP GPU" };
+static const char *const k3dNames[] = { "Off", "Software", "PSP GPU" };
+
 enum FontId { FONT_UI = 0, FONT_HD, FONT_TITLE };
 
 enum PromptBtn {
@@ -719,7 +722,8 @@ void ui_config_defaults(UiConfig *cfg)
 	cfg->adaptive = 1;
 	cfg->hud = 1;
 	cfg->mute = 0;
-	cfg->enable3d = 1;
+	cfg->renderer3d = PSPNDS_3D_GE;
+	cfg->renderer2d = 1;
 }
 
 static const char *config_paths[] = {
@@ -737,6 +741,9 @@ void ui_config_load(UiConfig *cfg)
 		f = fopen(config_paths[i], "r");
 	if (!f)
 		return;
+	// Files saved before these options existed meant the software renderers.
+	cfg->renderer3d = PSPNDS_3D_SOFTWARE;
+	cfg->renderer2d = 0;
 	char line[128];
 	while (fgets(line, sizeof(line), f)) {
 		char key[32], val[64];
@@ -750,7 +757,8 @@ void ui_config_load(UiConfig *cfg)
 		else if (!strcmp(key, "adaptive")) cfg->adaptive = n ? 1 : 0;
 		else if (!strcmp(key, "hud")) cfg->hud = n ? 1 : 0;
 		else if (!strcmp(key, "mute")) cfg->mute = n ? 1 : 0;
-		else if (!strcmp(key, "3d")) cfg->enable3d = n ? 1 : 0;
+		else if (!strcmp(key, "2d")) cfg->renderer2d = n == 1;
+		else if (!strcmp(key, "3d")) cfg->renderer3d = (n >= 0 && n <= 2) ? n : 1;
 	}
 	fclose(f);
 }
@@ -762,8 +770,8 @@ void ui_config_save(const UiConfig *cfg)
 		f = fopen("ms0:/PSP/GAME/PSPNDS/pspnds.ini", "w");
 	if (!f)
 		return;
-	fprintf(f, "theme=%d\nshell=%d\nlayout=%d\nframeskip=%d\nadaptive=%d\nhud=%d\nmute=%d\n3d=%d\n",
-		cfg->theme, cfg->shell, cfg->layout, cfg->frameskip, cfg->adaptive, cfg->hud, cfg->mute, cfg->enable3d);
+	fprintf(f, "theme=%d\nshell=%d\nlayout=%d\nframeskip=%d\nadaptive=%d\nhud=%d\nmute=%d\n3d=%d\n2d=%d\n",
+		cfg->theme, cfg->shell, cfg->layout, cfg->frameskip, cfg->adaptive, cfg->hud, cfg->mute, cfg->renderer3d, cfg->renderer2d);
 	fclose(f);
 }
 
@@ -1031,6 +1039,7 @@ static void draw_shelf(RomEntry *roms, int romCount, int selected, bool favOnly,
 enum {
 	SET_LAYOUT = 0,
 	SET_3D,
+	SET_2D,
 	SET_FRAMESKIP,
 	SET_ADAPTIVE,
 	SET_HUD,
@@ -1059,14 +1068,14 @@ static void draw_settings(const Theme &th, const UiConfig &cfg, int sel, bool ab
 
 	draw_text(20, 44, "DISPLAY", th.accent);
 	hline(78, 50, 382, th.line);
-	draw_text(20, 150, "INTERFACE", th.accent);
-	hline(92, 156, 368, th.line);
+	draw_text(20, 168, "INTERFACE", th.accent);
+	hline(92, 174, 368, th.line);
 
 	const char *labels[] = {
-		"Layout", "3D rasterizer", "Frameskip", "Adaptive skip", "HUD",
+		"Layout", "3D renderer", "2D renderer", "Frameskip", "Adaptive skip", "HUD",
 		"Theme", "Browser", "About"
 	};
-	const int ys[] = { 62, 80, 98, 116, 134, 168, 186, 212 };
+	const int ys[] = { 62, 80, 98, 116, 134, 152, 182, 200, 218 };
 	const char *layouts[] = { "Stacked", "Swapped", "Top", "Bottom" };
 	for (int i = 0; i < SET_COUNT; i++) {
 		if (i == sel)
@@ -1074,7 +1083,8 @@ static void draw_settings(const Theme &th, const UiConfig &cfg, int sel, bool ab
 		draw_text(20, ys[i], labels[i], i == sel ? th.ink : th.dim);
 		char value[24] = "";
 		if (i == SET_LAYOUT) snprintf(value, sizeof(value), "%s", layouts[cfg.layout]);
-		else if (i == SET_3D) snprintf(value, sizeof(value), "%s", cfg.enable3d ? "On" : "Off");
+		else if (i == SET_3D) snprintf(value, sizeof(value), "%s", k3dNames[cfg.renderer3d]);
+		else if (i == SET_2D) snprintf(value, sizeof(value), "%s", k2dNames[cfg.renderer2d]);
 		else if (i == SET_FRAMESKIP) snprintf(value, sizeof(value), "%d", cfg.frameskip);
 		else if (i == SET_ADAPTIVE) snprintf(value, sizeof(value), "%s", cfg.adaptive ? "On" : "Off");
 		else if (i == SET_HUD) snprintf(value, sizeof(value), "%s", cfg.hud ? "On" : "Off");
@@ -1112,7 +1122,8 @@ static int run_settings(UiConfig *cfg, const char *overTitle)
 		if (pressed & (PSP_CTRL_CROSS | PSP_CTRL_LEFT | PSP_CTRL_RIGHT)) {
 			int dir = (pressed & PSP_CTRL_LEFT) ? -1 : 1;
 			if (sel == SET_LAYOUT) cfg->layout = (cfg->layout + dir + 4) % 4;
-			else if (sel == SET_3D) cfg->enable3d = !cfg->enable3d;
+			else if (sel == SET_3D) cfg->renderer3d = (cfg->renderer3d + dir + 3) % 3;
+			else if (sel == SET_2D) cfg->renderer2d = !cfg->renderer2d;
 			else if (sel == SET_FRAMESKIP) cfg->frameskip = (cfg->frameskip + dir + 4) % 4;
 			else if (sel == SET_ADAPTIVE) cfg->adaptive = !cfg->adaptive;
 			else if (sel == SET_HUD) cfg->hud = !cfg->hud;
@@ -1302,18 +1313,19 @@ static void draw_pause_menu(const Theme &th, const char *gameTitle, int sel, con
 				draw_text(220, y, cfg.mute ? "On" : "Off", th.dim);
 		}
 	} else {
-		const char *rows[] = { "Layout", "3D rasterizer", "Frameskip", "HUD", "Back" };
+		const char *rows[] = { "Layout", "3D renderer", "2D renderer", "Frameskip", "HUD", "Back" };
 		const char *layouts[] = { "Stacked", "Swapped", "Top", "Bottom" };
-		for (int i = 0; i < 5; i++) {
+		for (int i = 0; i < 6; i++) {
 			int y = 78 + i * 24;
 			if (i == sel)
 				draw_band(y, 320, th);
 			draw_text(28, y, rows[i], i == sel ? th.ink : th.dim);
 			char value[24] = "";
 			if (i == 0) snprintf(value, sizeof(value), "%s", layouts[cfg.layout]);
-			if (i == 1) snprintf(value, sizeof(value), "%s", cfg.enable3d ? "On" : "Off");
-			if (i == 2) snprintf(value, sizeof(value), "%d", cfg.frameskip);
-			if (i == 3) snprintf(value, sizeof(value), "%s", cfg.hud ? "On" : "Off");
+			if (i == 1) snprintf(value, sizeof(value), "%s", k3dNames[cfg.renderer3d]);
+			if (i == 2) snprintf(value, sizeof(value), "%s", k2dNames[cfg.renderer2d]);
+			if (i == 3) snprintf(value, sizeof(value), "%d", cfg.frameskip);
+			if (i == 4) snprintf(value, sizeof(value), "%s", cfg.hud ? "On" : "Off");
 			if (value[0])
 				draw_text(300 - text_width(value), y, value, th.dim);
 		}
@@ -1333,7 +1345,7 @@ int ui_run_pause(const PspNdsFrame &frame, UiPlayState *play, UiConfig *cfg, con
 		sceCtrlReadBufferPositive(&pad, 1);
 		unsigned pressed = pad.Buttons & ~prev.Buttons;
 		prev = pad;
-		int count = 5;
+		int count = page ? 6 : 5;
 		if (pressed & PSP_CTRL_UP) sel = (sel + count - 1) % count;
 		if (pressed & PSP_CTRL_DOWN) sel = (sel + 1) % count;
 		if (!(pad.Buttons & PSP_CTRL_START) && !(pad.Buttons & PSP_CTRL_SELECT))
@@ -1361,11 +1373,12 @@ int ui_run_pause(const PspNdsFrame &frame, UiPlayState *play, UiConfig *cfg, con
 				if (sel == 4) return UI_PAUSE_EXIT;
 			} else {
 				if (sel == 0) cfg->layout = (cfg->layout + dir + 4) % 4;
-				else if (sel == 1) cfg->enable3d = !cfg->enable3d;
-				else if (sel == 2) {
+				else if (sel == 1) cfg->renderer3d = (cfg->renderer3d + dir + 3) % 3;
+				else if (sel == 2) cfg->renderer2d = !cfg->renderer2d;
+				else if (sel == 3) {
 					cfg->frameskip = (cfg->frameskip + dir + 4) % 4;
 					cfg->adaptive = 0;
-				} else if (sel == 3) cfg->hud = !cfg->hud;
+				} else if (sel == 4) cfg->hud = !cfg->hud;
 				else { page = 0; sel = 1; }
 			}
 		}

@@ -2,6 +2,8 @@ PSPDEV ?= $(HOME)/pspdev
 export PATH := $(PSPDEV)/bin:$(PATH)
 
 DESMUME := third_party/desmume/desmume/src
+# Write a .d file per object so header edits rebuild what includes them.
+DEPFLAGS := -MMD -MP
 INCLUDES := -Isrc/core -Isrc/core/compat -Isrc/core/jit -I$(DESMUME) -I$(DESMUME)/libretro-common/include -I$(DESMUME)/frontend/modules
 
 CORE_SRCS := \
@@ -131,8 +133,8 @@ CORE_SRCS := \
 
 HOST_CXX := clang++
 HOST_CC := clang
-HOST_FLAGS := -O2 -g -std=c++14 -DLSB_FIRST -DDESMUME_COCOA -I/usr/include $(INCLUDES)
-HOST_CFLAGS := -O2 -g -DLSB_FIRST $(INCLUDES)
+HOST_FLAGS := $(DEPFLAGS) -O2 -g -std=c++14 -DLSB_FIRST -DDESMUME_COCOA -I/usr/include $(INCLUDES)
+HOST_CFLAGS := $(DEPFLAGS) -O2 -g -DLSB_FIRST $(INCLUDES)
 HOST_OBJS := $(patsubst %,build/host/%.o,$(CORE_SRCS))
 
 .PHONY: all oracle homebrew psp clean compare hwbench
@@ -165,11 +167,17 @@ testdata/homebrew_pattern.nds: tools/make_homebrew_rom.py tools/homebrew/arm9.c 
 
 PSP_CXX := psp-g++
 PSP_CC := psp-gcc
-PSP_FLAGS := -O2 -G0 -std=c++14 -DPSP -DHAVE_JIT -DPSPNDS_USE_ME -DHOST_32 -DLSB_FIRST -D_GNU_SOURCE -ffast-math -fexceptions -fno-rtti -fpermissive -include strings.h -include src/core/jit/jit_compat.h $(INCLUDES) -Isrc/frontend/psp -I$(PSPDEV)/psp/include -I$(PSPDEV)/psp/sdk/include
-PSP_HOT_FLAGS := -O3 -G0 -std=c++14 -DPSP -DHAVE_JIT -DPSPNDS_USE_ME -DHOST_32 -DLSB_FIRST -D_GNU_SOURCE -ffast-math -fexceptions -fno-rtti -fpermissive -include strings.h -include src/core/jit/jit_compat.h $(INCLUDES) -Isrc/frontend/psp -I$(PSPDEV)/psp/include -I$(PSPDEV)/psp/sdk/include
-PSP_CFLAGS := -O2 -G0 -DPSP -DHOST_32 -DLSB_FIRST $(INCLUDES) -I$(PSPDEV)/psp/include -I$(PSPDEV)/psp/sdk/include
-PSP_CORE_SRCS := $(CORE_SRCS) src/core/jit/arm_jit.cpp src/core/jit/blockdecoder.cpp src/core/jit/jit_cycles.cpp src/core/jit/jit_hot.cpp src/core/jit/mips_code_emiter.cpp src/core/compat/pcap_stub.cpp src/frontend/psp/sound.cpp src/frontend/psp/gu_display.cpp src/frontend/psp/vfpu_ops.cpp src/frontend/psp/me_audio.cpp src/frontend/psp/me_worker.cpp src/frontend/psp/rom_browser.cpp src/frontend/psp/ui.cpp
-PSP_ASM_SRCS := src/core/jit/DisableFPUExceptions.S src/core/jit/arm_jit_dispatch.S
+# ARM7_ON_ME=1 builds the unfinished ARM7-on-Media-Engine path. Run make clean
+# when switching, since objects from both builds do not mix.
+ARM7_ON_ME ?= 0
+ifeq ($(ARM7_ON_ME),1)
+ME_FLAGS := -DPSPNDS_ARM7_ON_ME
+endif
+PSP_FLAGS := $(DEPFLAGS) $(ME_FLAGS) -O2 -G0 -std=c++14 -DPSP -DHAVE_JIT -DPSPNDS_USE_ME -DHOST_32 -DLSB_FIRST -D_GNU_SOURCE -ffast-math -fexceptions -fno-rtti -fpermissive -include strings.h -include src/core/jit/jit_compat.h $(INCLUDES) -Isrc/frontend/psp -I$(PSPDEV)/psp/include -I$(PSPDEV)/psp/sdk/include
+PSP_HOT_FLAGS := $(DEPFLAGS) $(ME_FLAGS) -O3 -G0 -std=c++14 -DPSP -DHAVE_JIT -DPSPNDS_USE_ME -DHOST_32 -DLSB_FIRST -D_GNU_SOURCE -ffast-math -fexceptions -fno-rtti -fpermissive -include strings.h -include src/core/jit/jit_compat.h $(INCLUDES) -Isrc/frontend/psp -I$(PSPDEV)/psp/include -I$(PSPDEV)/psp/sdk/include
+PSP_CFLAGS := $(DEPFLAGS) -O2 -G0 -DPSP -DHOST_32 -DLSB_FIRST $(INCLUDES) -I$(PSPDEV)/psp/include -I$(PSPDEV)/psp/sdk/include
+PSP_CORE_SRCS := $(CORE_SRCS) src/core/jit/arm_jit.cpp src/core/jit/blockdecoder.cpp src/core/jit/jit_cycles.cpp src/core/jit/jit_hot.cpp src/core/jit/idle_skip.cpp src/core/jit/mips_code_emiter.cpp src/core/compat/pcap_stub.cpp src/frontend/psp/sound.cpp src/frontend/psp/gu_display.cpp src/frontend/psp/ge_render2d.cpp src/frontend/psp/ge_render3d.cpp src/frontend/psp/vfpu_ops.cpp src/frontend/psp/me_audio.cpp src/frontend/psp/me_worker.cpp src/frontend/psp/rom_browser.cpp src/frontend/psp/ui.cpp
+PSP_ASM_SRCS := src/core/jit/DisableFPUExceptions.S src/core/jit/arm_jit_dispatch.S src/core/jit/arm_jit_run.S
 PSP_OBJS := $(patsubst %,build/psp/%.o,$(PSP_CORE_SRCS)) $(patsubst %,build/psp/%.o,$(PSP_ASM_SRCS))
 
 build/psp/%.cpp.o: %.cpp
@@ -209,6 +217,10 @@ build/psp/src/core/jit/blockdecoder.cpp.o: src/core/jit/blockdecoder.cpp
 	$(PSP_CXX) $(PSP_HOT_FLAGS) -c $< -o $@
 
 build/psp/src/core/jit/jit_cycles.cpp.o: src/core/jit/jit_cycles.cpp
+	@mkdir -p $(dir $@)
+	$(PSP_CXX) $(PSP_HOT_FLAGS) -c $< -o $@
+
+build/psp/src/core/jit/idle_skip.cpp.o: src/core/jit/idle_skip.cpp
 	@mkdir -p $(dir $@)
 	$(PSP_CXX) $(PSP_HOT_FLAGS) -c $< -o $@
 
@@ -257,6 +269,18 @@ compare: oracle homebrew
 
 hwbench: psp homebrew
 	./tools/psp/pack_hwbench.sh
+
+-include $(HOST_OBJS:.o=.d) build/host/src/frontend/host/oracle.cpp.d
+-include $(PSP_OBJS:.o=.d) build/psp/src/frontend/psp/main.cpp.d
+
+# version.cpp wants this header on macOS. DeSmuME's own build scripts generate
+# it, so a fresh clone does not have one.
+build/host/gen/scmrev.h:
+	mkdir -p $(dir $@)
+	printf '#define SCM_DESC_STR "pspnds"\n#define SCM_BRANCH_STR ""\n#define SCM_REV_STR ""\n#define SCM_COMMITS_AHEAD_MASTER 0\n' > $@
+
+build/host/third_party/desmume/desmume/src/version.cpp.o: build/host/gen/scmrev.h
+build/host/third_party/desmume/desmume/src/version.cpp.o: HOST_FLAGS += -Ibuild/host/gen
 
 clean:
 	rm -rf build testdata/homebrew_pattern.nds
